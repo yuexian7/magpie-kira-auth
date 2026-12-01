@@ -229,35 +229,89 @@ test('mergeLists 后者优先', () => {
 
 // ---------------------------------------------------------------- usage
 
-test('API Key 账号：用量卡 + 不能签到的提示', () => {
+// 接口真实形状：/api/user/usage 把数字放在 summary，把额度分档放在 freeLimitSettings
+function usageBody(summary = {}, freeLimitSettings = {}, extra = {}) {
+  return { summary, freeLimitSettings, ...extra }
+}
+
+test('用量卡：三种额度分开显示，总余额含免费额度', () => {
+  const out = buildUsage({
+    auth: { type: 'oauth', access: 'jwt' },
+    profile: { email: 'a@b.c', balances: { vnd_balance: 26300, token_balance: 1000 } },
+    summary: usageBody(
+      { tokensUsedToday: 500, kiraMiniUsedToday: 500, vndBalance: 26300, totalTokens: 9000, totalRequests: 3 },
+      { limitDefault: 150000000 }
+    ),
+    vndPerUsd: 26300
+  })
+  const free = out.windows.find((w) => w.name === 'Free Model Tokens（今日）')
+  assert.equal(free.limit, 150000000, '默认档用 freeLimitSettings.limitDefault')
+  assert.equal(free.amount, 500)
+  assert.equal(free.used, undefined, 'used 是百分比，不能把 token 数塞进去')
+  const kira = out.windows.find((w) => w.name === 'Kira Model Tokens')
+  assert.equal(kira.balance, 1000)
+  const wallet = out.windows.find((w) => w.name === '钱包余额')
+  assert.equal(wallet.balance, 1, '钱包按美元显示')
+  assert.equal(wallet.unit, 'USD')
+  assert.equal(wallet.aside, true)
+  const today = out.windows.find((w) => w.name === '今日用量')
+  assert.match(today.display, /今天用掉 500 tokens/)
+  // 总余额 = 免费额度剩下的 + Kira tokens，钱包单独按美元跟在后面
+  assert.match(out.balance, /^150,000,500 tokens（含免费 149,999,500）/, '总余额把免费额度也算进去')
+  assert.match(out.balance, /钱包 \$1\.00/)
+  assert.equal(out.plan, '订阅套餐')
+})
+
+test('用量卡：免费额度按钱包分档', () => {
+  const limitAt = (vnd) =>
+    buildUsage({
+      auth: { type: 'oauth', access: 'jwt' },
+      profile: { email: 'a@b.c', balances: { vnd_balance: vnd, token_balance: 0 } },
+      summary: usageBody({ vndBalance: vnd }, {
+        limitDefault: 150000000,
+        limitHasBalance: 250000000,
+        limit50k: 500000000,
+        limit50kThreshold: 1000000,
+        limit100kThreshold: 2000000
+      })
+    }).windows.find((w) => w.name === 'Free Model Tokens（今日）')
+  assert.equal(limitAt(0).limit, 150000000)
+  assert.equal(limitAt(1000).limit, 250000000)
+  assert.equal(limitAt(1000000).limit, 500000000)
+  assert.equal(limitAt(5000000).limit, undefined, '够有钱就是不限量')
+  assert.match(limitAt(5000000).display, /不限量/)
+})
+
+test('用量卡：没买套餐就不显示套餐行，买了才显示', () => {
+  const base = {
+    auth: { type: 'oauth', access: 'jwt' },
+    profile: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 0 } },
+    summary: usageBody({ tokensUsedToday: 1 }, { limitDefault: 150000000 })
+  }
+  assert.equal(buildUsage(base).windows.filter((w) => /Token 包|次数包/.test(w.name)).length, 0)
+  const withPackages = buildUsage({
+    ...base,
+    packages: [
+      { name: 'Kira Token 包 A', package_type: 'tokens', tokens_remaining: 5000, display_status: 'active' },
+      { name: '次数包 B', package_type: 'requests', requests_remaining: 20, display_status: 'active' },
+      { name: '过期的包', package_type: 'tokens', tokens_remaining: 0, display_status: 'expired' }
+    ]
+  })
+  const rows = withPackages.windows.filter((w) => /Token 包|次数包/.test(w.name))
+  assert.equal(rows.length, 2)
+  assert.match(rows[0].display, /5,000 tokens/)
+  assert.match(rows[1].display, /20 次请求/)
+})
+
+test('用量卡：API Key 账号不能签到', () => {
   const out = buildUsage({
     auth: { type: 'api', key: 'k' },
-    profile: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 13460, free_daily_limit: 100000000, tokens_used_today: 67 } },
+    profile: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 13460 } },
     summary: null
   })
   assert.equal(out.user, 'a@b.c')
-  const free = out.windows.find((w) => w.name.includes('免费模型额度'))
-  assert.equal(free.amount, 67)
-  assert.equal(free.limit, 100000000)
-  assert.equal(free.used, undefined, 'used 是百分比，不能把 token 数塞进去')
-  assert.equal(free.aside, undefined)
-  const vnd = out.windows.find((w) => w.name === 'VND 钱包')
-  assert.equal(vnd.balance, 0)
-  assert.equal(vnd.aside, true)
   const note = out.windows.find((w) => w.name === '每日签到')
   assert.match(note.display, /API Key/)
-})
-
-test('账号模式：含签到加成与累计用量', () => {
-  const out = buildUsage({
-    auth: { type: 'oauth', access: 'jwt' },
-    profile: { email: 'x@y.z', balances: { vnd_balance: 5000, token_balance: 100, free_daily_limit: -1, tokens_used_today: 10 } },
-    summary: { freeDailyLimit: -1, kiraMiniUsedToday: 10, checkinBonus: 50000000, isCheckedInToday: true, totalTokens: 999, totalRequests: 3, vndBalance: 5000 }
-  })
-  const free = out.windows.find((w) => w.name.includes('免费模型额度'))
-  assert.match(free.display, /不限量/)
-  assert.ok(out.windows.find((w) => w.name === '签到加成'))
-  assert.ok(out.windows.find((w) => w.name === '累计用量'))
 })
 
 test('usage hook 遇到 401 标 signIn expired', async () => {
@@ -269,21 +323,27 @@ test('usage hook 遇到 401 标 signIn expired', async () => {
   assert.ok(out.error)
 })
 
-test('usage hook 账号模式汇总 profile + summary', async () => {
+test('usage hook：账号模式带公开设置和套餐，且没有充值/注册按钮', async () => {
   const shared = sharedWith({
     cardActions: true,
     fetch: async (url) => {
-      if (String(url).includes('/user/profile'))
-        return jsonRes({ user: { email: 'a@b.c', balances: { vnd_balance: 1, token_balance: 2, free_daily_limit: 100, tokens_used_today: 3 } } })
-      if (String(url).includes('/api/user/usage'))
-        return jsonRes({ summary: { freeDailyLimit: 100, tokensUsedToday: 3, checkinBonus: 50, isCheckedInToday: true, totalTokens: 10, totalRequests: 1 } })
+      const u = String(url)
+      if (u.includes('/user/profile')) return jsonRes({ user: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 2 } } })
+      if (u.includes('/api/user/usage'))
+        return jsonRes({
+          summary: { freeDailyLimit: 100000000, tokensUsedToday: 3, totalTokens: 10, totalRequests: 1, vndBalance: 0 },
+          freeLimitSettings: { limitDefault: 150000000 }
+        })
+      if (u.includes('/api/auth/public-settings')) return jsonRes({ settings: { free_limit_default: '100000000' } })
+      if (u.includes('/api/user/my-packages')) return jsonRes({ packages: [] })
       return jsonRes({}, 404)
     }
   })
   const out = await usageHook(shared)(async () => ({ type: 'oauth', access: 'jwt' }))
   assert.equal(out.user, 'a@b.c')
-  assert.ok(Array.isArray(out.actions) && out.actions.length >= 1)
-  assert.ok(out.windows.length >= 3)
+  assert.equal(out.actions, undefined, '别再加充值/注册按钮')
+  const free = out.windows.find((w) => w.name === 'Free Model Tokens（今日）')
+  assert.equal(free.limit, 150000000, '账户自己的分档优先于 summary.freeDailyLimit')
 })
 
 // ---------------------------------------------------------------- checkin

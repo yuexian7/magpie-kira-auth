@@ -24,7 +24,9 @@ function isFreeRow(row) {
   return row?.is_free === true || row?.free === true
 }
 
-function tagFor(row, rate) {
+// 标签只放这一条模型特有的信息：免费 / 类型 / 真实折扣。
+// 上下文长度不写在这里——magpie 会按 limit 自己标注（1M 之类）。
+function tagFor(row) {
   if (isFreeRow(row)) return '免费'
   if (row.type === 'video') {
     const cfg = row.video_config || {}
@@ -33,9 +35,13 @@ function tagFor(row, rate) {
   }
   if (row.type === 'image') return '图像'
   if (row.type === 'audio') return 'TTS'
-  const ctx = num(row.input_limit ?? row.ctx)
-  if (ctx >= 1000000) return '1M 上下文'
-  if (ctx >= 200000) return Math.round(ctx / 1000) + 'K 上下文'
+  // discount_percent 是真实的打折幅度（Kira 没有积分倍率那一说），
+  // 没有结束时间或还没到期才算数
+  const disc = num(row.discount_percent ?? row.disc)
+  if (disc > 0 && disc < 100) {
+    const ends = row.promo_end_at ? Date.parse(row.promo_end_at) : 0
+    if (!ends || ends > Date.now()) return Math.round(disc) + '% 折扣'
+  }
   return ''
 }
 
@@ -107,14 +113,9 @@ export function toModel(row, { vndPerUsd } = {}) {
     capabilities: capabilitiesOf(row, input),
     release_date: row.created ? new Date(num(row.created) * 1000).toISOString().slice(0, 10) : '',
     variants: {},
-    tag: tagFor(row, vndPerUsd)
+    tag: tagFor(row)
   }
   if (isFreeRow(row)) base.free = true
-  const disc = num(row.discount_percent ?? row.disc)
-  if (disc > 0 && disc < 100) {
-    base.rate = Math.round((100 - disc) * 10) / 1000
-    base.rateWas = 1
-  }
 
   if (type === 'image') {
     base.capabilities.output = { text: false, image: true, audio: false, video: false, pdf: false }

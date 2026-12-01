@@ -141,6 +141,26 @@ export async function getUsageSummary(token, fetchImpl = fetch) {
   return body ?? null
 }
 
+// 公开设置（不需要登录）：免费额度的分档阈值都在这里
+export async function getPublicSettings(fetchImpl = fetch) {
+  const res = await kiraFetch(ORIGIN + '/api/auth/public-settings', {}, fetchImpl)
+  const body = await asJSON(res)
+  const settings = body?.settings ?? body
+  return settings && typeof settings === 'object' ? settings : null
+}
+
+// 账户买过的 token / 次数套餐（只有买过的才会出现）
+export async function getMyPackages(token, fetchImpl = fetch) {
+  const res = await kiraFetch(ORIGIN + '/api/user/my-packages', { headers: authHeaders(token) }, fetchImpl)
+  if (!res.ok) return []
+  const body = await asJSON(res)
+  if (Array.isArray(body)) return body
+  for (const key of ['packages', 'items', 'data', 'myPackages']) {
+    if (Array.isArray(body?.[key])) return body[key]
+  }
+  return []
+}
+
 export async function getRecentLogs(token, limit = 5, fetchImpl = fetch) {
   const res = await kiraFetch(
     BASE + '/user/usage/logs?page=1&limit=' + encodeURIComponent(limit),

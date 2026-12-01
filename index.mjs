@@ -14,6 +14,8 @@ import {
   authHeaders,
   checkIn,
   explain,
+  getMyPackages,
+  getPublicSettings,
   getUsageSummary,
   getUserProfile,
   isSignInError,
@@ -470,25 +472,79 @@ async function systemOne(init, token, shared) {
 
 // ---------------------------------------------------------------- 用量
 
-function buildUsage({ auth, profile, summary, style }) {
+// Kira 把额度分成三块：
+//   · Free Model Tokens —— 新号赠送 / 签到 / 活动给的，按天刷新，用完才轮到钱包
+//   · Kira Model Tokens —— 购买标准、专业、企业订阅送的，不按天刷新
+//   · Wallet Balance    —— 钱包充值，按量付费（站内是 VND，这里按美元显示）
+// 另外还有 token / 次数套餐，账户买了哪个就只显示哪个。
+function numOr(value, fallback = 0) {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+
+// 免费额度按钱包余额分档（跟 kiraai.vn 网页上的算法一致）：
+//   余额 ≥ 100k 档阈值 → 不限量；≥ 50k 档 → 500M/天；只要有钱 → 250M/天；没钱 → 账户默认档
+function freeDailyLimitOf({ settings, publicSettings, walletVnd, fallback }) {
+  const pick = (key, publicKey, def) => {
+    const raw = settings?.[key] ?? publicSettings?.[publicKey]
+    if (raw === undefined || raw === null || raw === '') return def
+    const n = Number(raw)
+    return Number.isFinite(n) ? n : def
+  }
+  const threshold50k = pick('limit50kThreshold', 'free_limit_threshold_1', 1000000)
+  const threshold100k = pick('limit100kThreshold', 'free_limit_balance_100k', 2000000)
+  const base = pick('limitDefault', 'free_limit_default', fallback)
+  if (walletVnd >= threshold100k) return -1
+  if (walletVnd >= threshold50k) return pick('limit50k', 'free_limit_balance_50k', base)
+  if (walletVnd > 0) return pick('limitHasBalance', 'free_limit_has_balance', base)
+  return base
+}
+
+function usdOf(vnd, vndPerUsd) {
+  const rate = numOr(vndPerUsd, 0) > 0 ? numOr(vndPerUsd, 0) : DEFAULT_VND_PER_USD
+  return Math.round((numOr(vnd) / rate) * 100) / 100
+}
+
+function money(n) {
+  return '$' + Number(n || 0).toFixed(2)
+}
+
+// 「今天已经签到过了」的加成、当天用量都从 summary 里读；接口把真正的数字放在 summary.summary，
+// 额度分档设置放在最外层 freeLimitSettings。
+function buildUsage({ auth, profile, summary, settings, packages, style, vndPerUsd }) {
   const windows = []
   const key = isKeyAccount(auth)
   const balances = profile?.balances || {}
+  const s = (summary && (summary.summary || summary)) || {}
+  const freeSettings = settings || summary?.freeLimitSettings || {}
 
-  const freeLimit = Number(balances.free_daily_limit ?? summary?.freeDailyLimit ?? 0)
-  const usedToday = Number(balances.tokens_used_today ?? summary?.tokensUsedToday ?? 0)
-  const miniUsed = Number(summary?.kiraMiniUsedToday ?? usedToday)
+  const walletVnd = numOr(s.vndBalance ?? balances.vnd_balance)
+  const usedToday = numOr(s.tokensUsedToday ?? balances.tokens_used_today)
+  const miniUsed = numOr(s.kiraMiniUsedToday, usedToday)
+  const rawKiraTokens = balances.token_balance ?? s.tokenBalance
+  const kiraTokens = rawKiraTokens === null || rawKiraTokens === undefined ? null : numOr(rawKiraTokens)
+  const kiraExpires = balances.token_expires_at || s.tokenExpiresAt || null
   const resetsAt = new Date(nextKiraDayReset()).toISOString()
 
+  const freeLimit = freeDailyLimitOf({
+    settings: freeSettings,
+    publicSettings: settings?.publicSettings,
+    walletVnd,
+    fallback: numOr(s.freeDailyLimit, 0)
+  })
+
+  // 1. Free Model Tokens（今日）
   if (freeLimit === -1) {
     windows.push({
-      name: '免费模型额度',
-      display: '不限量（今日已用 ' + fmt(miniUsed) + ' tokens）'
+      name: 'Free Model Tokens（今日）',
+      display: '不限量 · 今日已用 ' + fmt(miniUsed) + ' tokens',
+      resetsAt,
+      span: 86400
     })
   } else if (freeLimit > 0) {
-    // used 是百分比，amount / limit 是它自己的计数；只给计数，占比交给 magpie 算
+    // amount / limit 是计数，used 是百分比留给 magpie 自己算
     windows.push({
-      name: '免费模型额度（今日）',
+      name: 'Free Model Tokens（今日）',
       amount: miniUsed,
       limit: freeLimit,
       unit: 'tokens',
@@ -497,41 +553,62 @@ function buildUsage({ auth, profile, summary, style }) {
       display: '今日 ' + fmt(miniUsed) + ' / ' + fmt(freeLimit) + ' tokens'
     })
   } else if (usedToday > 0) {
-    windows.push({ name: '免费模型额度（今日）', display: '今日已用 ' + fmt(usedToday) + ' tokens' })
+    windows.push({ name: 'Free Model Tokens（今日）', display: '今日已用 ' + fmt(usedToday) + ' tokens' })
   }
 
-  const vnd = Number(balances.vnd_balance ?? summary?.vndBalance ?? 0)
+  // 2. Kira Model Tokens（订阅送的，不按天刷新）
+  if (kiraTokens === null) {
+    windows.push({ name: 'Kira Model Tokens', display: '不限量' })
+  } else if (kiraTokens > 0 || !key) {
+    windows.push({
+      name: 'Kira Model Tokens',
+      balance: kiraTokens,
+      unit: 'tokens',
+      ...(kiraExpires ? { runsOutAt: kiraExpires } : {}),
+      display: fmt(kiraTokens) + ' tokens' + (kiraExpires ? '（' + String(kiraExpires).slice(0, 10) + ' 到期）' : '')
+    })
+  }
+
+  // 3. 钱包余额（站内以 VND 记账，这里按美元显示）
+  const walletUsd = usdOf(walletVnd, vndPerUsd)
   windows.push({
-    name: 'VND 钱包',
-    balance: vnd,
-    unit: 'VND',
+    name: '钱包余额',
+    balance: walletUsd,
+    unit: 'USD',
     aside: true,
-    display: fmt(vnd) + ' VND'
+    display: money(walletUsd) + (walletVnd > 0 ? '（' + fmt(walletVnd) + ' VND）' : '')
   })
 
-  const tokens = Number(balances.token_balance ?? 0)
-  const expiresAt = balances.token_expires_at || summary?.tokenExpiresAt || null
-  windows.push({
-    name: 'Token 余额',
-    balance: tokens,
-    unit: 'tokens',
-    aside: true,
-    ...(expiresAt ? { runsOutAt: expiresAt } : {}),
-    display: fmt(tokens) + ' tokens' + (expiresAt ? '（' + String(expiresAt).slice(0, 10) + ' 到期）' : '')
-  })
+  // 4. 今天用掉多少 token
+  windows.push({ name: '今日用量', display: '今天用掉 ' + fmt(usedToday) + ' tokens' })
 
+  // 5. 买过的 token / 次数套餐（没买就不显示）
+  for (const item of packages || []) {
+    const state = String(item.display_status || item.status || 'active')
+    if (state === 'expired' || state === 'cancelled' || state === 'exhausted') continue
+    const name = String(item.name || item.package_name || item.title || 'Token 套餐')
+    const isRequests = String(item.package_type || '') === 'requests'
+    const left = isRequests ? numOr(item.requests_remaining) : numOr(item.tokens_remaining)
+    if (left <= 0) continue
+    windows.push({
+      name,
+      display: '剩余 ' + fmt(left) + (isRequests ? ' 次请求' : ' tokens')
+    })
+  }
+
+  // 6. 签到 + 累计用量
   if (summary) {
-    const bonus = Number(summary.checkinBonus || 0)
-    const checked = summary.isCheckedInToday === true
+    const bonus = numOr(s.checkinBonus)
+    const checked = s.isCheckedInToday === true || s.checkedInToday === true
     if (bonus > 0) {
       windows.push({ name: '签到加成', display: '今日签到 +' + fmt(bonus) + ' tokens', aside: true })
     } else {
       windows.push({ name: '签到', display: checked ? '今日已签到' : '今日未签到', aside: true })
     }
-    if (Number(summary.totalTokens) > 0) {
+    if (numOr(s.totalTokens) > 0) {
       windows.push({
         name: '累计用量',
-        display: fmt(summary.totalTokens) + ' tokens / ' + fmt(summary.totalRequests) + ' 次请求',
+        display: fmt(s.totalTokens) + ' tokens / ' + fmt(s.totalRequests) + ' 次请求',
         aside: true
       })
     }
@@ -543,12 +620,24 @@ function buildUsage({ auth, profile, summary, style }) {
     })
   }
 
+  // 总余额：把免费额度剩下的 + Kira tokens 都算上，钱包单独按美元跟在后面
+  const freeLeft = freeLimit === -1 ? 0 : Math.max(0, freeLimit - miniUsed)
+  const totalTokens = freeLimit === -1 ? numOr(kiraTokens) : freeLeft + numOr(kiraTokens)
+  const balanceParts = []
+  balanceParts.push(freeLimit === -1 ? '免费额度不限量' : fmt(totalTokens) + ' tokens（含免费 ' + fmt(freeLeft) + '）')
+  balanceParts.push('钱包 ' + money(walletUsd))
+
   const out = {
     user: profile?.email || profile?.username || '',
-    balance: fmt(tokens) + ' tokens · ' + fmt(vnd) + ' VND',
+    balance: balanceParts.join(' · '),
     windows
   }
-  if (profile?.plan_name || profile?.plan) out.plan = String(profile.plan_name || profile.plan)
+
+  // 用在哪种额度上，就对应哪种套餐
+  const subscribed = numOr(kiraTokens) > 0 || Boolean(profile?.plan_name || profile?.plan)
+  if (subscribed) out.plan = '订阅套餐'
+  else if (walletUsd > 0 && (freeLimit !== -1 && freeLeft <= 0)) out.plan = '按量付费'
+  else out.plan = '免费套餐'
   return out
 }
 
@@ -567,6 +656,28 @@ function usageHook(shared) {
       return { error: explain(error, shared.opts.error_style), windows: [] }
     }
 
+    // 站内的 state.user 就是 /api/auth/me 的 user：token_balance / vnd_balance 在这里最准
+    let me = null
+    if (!key) {
+      try {
+        me = await verifyJWT(token, shared.fetch)
+      } catch {
+        me = null
+      }
+    }
+    if (me) {
+      profile = {
+        ...(me || {}),
+        ...(profile || {}),
+        balances: {
+          ...(profile?.balances || {}),
+          ...(me?.token_balance === undefined ? {} : { token_balance: me.token_balance }),
+          ...(me?.vnd_balance === undefined ? {} : { vnd_balance: me.vnd_balance }),
+          ...(me?.token_expires_at ? { token_expires_at: me.token_expires_at } : {})
+        }
+      }
+    }
+
     let summary = null
     if (!key) {
       try {
@@ -577,15 +688,31 @@ function usageHook(shared) {
       }
     }
 
-    const result = buildUsage({ auth, profile, summary, style: shared.opts.error_style })
-    if (shared.cardActions) {
-      const actions = [
-        { id: 'topup', label: '打开 Kira 充值' },
-        { id: 'register', label: '注册 Kira 账号' }
-      ]
-      result.actions = actions
+    // 额度分档、套餐这些都是锦上添花，拿不到就算了
+    let publicSettings = shared.publicSettings
+    if (!publicSettings) {
+      try {
+        publicSettings = (await getPublicSettings(shared.fetch)) || null
+      } catch {
+        publicSettings = null
+      }
     }
-    return result
+    let packages = []
+    try {
+      packages = await getMyPackages(token, shared.fetch)
+    } catch {
+      packages = []
+    }
+
+    return buildUsage({
+      auth,
+      profile,
+      summary,
+      settings: { ...(summary?.freeLimitSettings || {}), publicSettings },
+      packages,
+      vndPerUsd: shared.opts.vnd_per_usd,
+      style: shared.opts.error_style
+    })
   }
 }
 
