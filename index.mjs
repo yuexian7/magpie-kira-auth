@@ -720,7 +720,7 @@ function buildMethods(shared) {
 
 // ---------------------------------------------------------------- 插件入口
 
-export default async function kiraPlugin(input = {}, options = {}) {
+async function kiraPlugin(input = {}, options = {}) {
   const opts = readOptions(input, options)
   const shared = {
     opts,
@@ -773,6 +773,10 @@ export default async function kiraPlugin(input = {}, options = {}) {
     }
   }
 }
+
+// 同一份插件函数的具名导出：OpenCode 1.x 的入口（opencode.mjs）要它。
+export { kiraPlugin as KiraAuthPlugin }
+export default kiraPlugin
 
 export const _internal = {
   PROVIDER_ID,

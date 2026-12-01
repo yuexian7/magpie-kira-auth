@@ -3,13 +3,14 @@
   "version": "0.1.0",
   "description": "Kira AI（kiraai.vn）订阅：邮箱密码、浏览器或 API Key 登录，用账号走原生 OpenAI 对话，实时模型与价格、每日签到、免费额度与钱包余额用量卡，并支持图片、视频、语音与决策模型。",
   "type": "module",
-  "main": "./index.mjs",
+  "main": "./opencode.mjs",
   "exports": {
-    ".": "./index.mjs",
-    "./server": "./index.mjs"
+    ".": "./opencode2.mjs"
   },
   "files": [
     "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
     "api.mjs",
     "models.mjs",
     "catalog.mjs",
