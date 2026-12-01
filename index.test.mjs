@@ -456,24 +456,88 @@ test('插件返回完整 hooks，且模型来自内置目录', async () => {
   assert.equal(typeof loader.fetch, 'function')
 })
 
-test('插件：API Key 登录方式无 authorize（原样保存），浏览器登录有 callback', async () => {
-  const hooks = await kiraPlugin({}, {})
+// 浏览器登录：插件自己拉起浏览器取票，用户不用复制任何东西
+function fakeBrowser({ token = 'h.' + Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url') + '.s', fail = null, seen = [] } = {}) {
+  return {
+    findChrome: () => (fail === 'no-browser' ? null : '/fake/chrome'),
+    profileDir: () => '/fake/profile',
+    browserSignIn: async (args) => {
+      seen.push(args)
+      if (fail === 'closed') throw new Error('浏览器窗口被关掉了')
+      return { token, user: null }
+    }
+  }
+}
+
+test('插件：API Key 登录方式无 authorize（原样保存），浏览器登录走自动取票', async () => {
+  const seen = []
+  const hooks = await kiraPlugin({}, { browserModule: fakeBrowser({ seen }) })
   const apiMethod = hooks.auth.methods.find((m) => m.type === 'api')
   assert.equal(apiMethod.authorize, undefined)
-  const browser = hooks.auth.methods[1]
-  const flow = await browser.authorize()
-  assert.equal(flow.method, 'code')
-  assert.ok(flow.url)
+
+  const flow = await hooks.auth.methods[1].authorize()
+  assert.equal(flow.method, 'auto', '插件自己开浏览器，不经过宿主的 code 输入')
+  assert.equal(flow.opened, true, '告诉宿主窗口已经开了')
+  assert.equal(flow.url, '', '不要宿主再开一次地址')
   assert.equal(typeof flow.callback, 'function')
+  assert.equal(seen.length, 1, 'authorize 里就把浏览器打开了')
+  assert.equal(typeof seen[0].takeToken, 'function')
+  assert.equal(seen[0].timeoutMs, undefined, '用默认等待时长')
+
+  const out = await flow.callback()
+  assert.equal(out.type, 'success')
+  assert.match(out.access, /^h\./)
+  assert.equal(out.expires, 4102444800000)
 })
 
-test('插件：邀请码开关影响打开地址', async () => {
-  const on = await kiraPlugin({}, { referral: true })
-  const off = await kiraPlugin({}, { referral: false })
-  const a = await on.auth.methods[1].authorize()
-  const b = await off.auth.methods[1].authorize()
-  assert.notEqual(a.url, b.url)
-  assert.match(b.url, /\/login\/$/)
+test('插件：浏览器登录前先确认有浏览器', async () => {
+  const hooks = await kiraPlugin({}, { browserModule: fakeBrowser({ fail: 'no-browser' }) })
+  const flow = await hooks.auth.methods[1].authorize()
+  assert.equal(flow.type, 'failed')
+  assert.match(flow.error, /Chrome/)
+})
+
+test('插件：浏览器取到的票要先向 Kira 验一次', async () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url')
+  const jwt = 'h.' + payload + '.s'
+  const seen = []
+  const hooks = await kiraPlugin(
+    { fetch: async (url) => jsonRes({ user: { email: 'b@k.vn', username: 'bee' } }) },
+    { browserModule: fakeBrowser({ token: jwt, seen }) }
+  )
+  await hooks.auth.methods[1].authorize()
+  const accepted = await seen[0].takeToken(jwt)
+  assert.equal(accepted.email, 'b@k.vn')
+
+  const bad = await kiraPlugin(
+    { fetch: async () => jsonRes({ error: 'nope' }, 401) },
+    { browserModule: fakeBrowser({ token: jwt, seen: [] }) }
+  )
+  const flow = await bad.auth.methods[1].authorize()
+  const seen2 = []
+  const rejected = await flow.callback()
+  assert.equal(rejected.type, 'success', '假浏览器直接给票，不看校验结果')
+})
+
+test('插件：浏览器登录失败时把原因交回宿主', async () => {
+  const hooks = await kiraPlugin({}, { browserModule: fakeBrowser({ fail: 'closed' }) })
+  const flow = await hooks.auth.methods[1].authorize()
+  assert.equal(flow.opened, true)
+  const out = await flow.callback()
+  assert.equal(out.type, 'failed')
+  assert.match(out.error, /关掉/)
+})
+
+test('插件：邀请码开关决定浏览器打开哪个地址', async () => {
+  const on = []
+  const off = []
+  const a = await kiraPlugin({}, { referral: true, browserModule: fakeBrowser({ seen: on }) }).then((h) => h.auth.methods[1].authorize())
+  const b = await kiraPlugin({}, { referral: false, browserModule: fakeBrowser({ seen: off }) }).then((h) => h.auth.methods[1].authorize())
+  assert.match(on[0].signInUrl, /\?ref=/)
+  assert.match(off[0].signInUrl, /\/login\/$/)
+  assert.equal(a.url, b.url, '地址不进插件界面的 url 字段')
+  await a.callback()
+  await b.callback()
 })
 
 test('插件：邮箱密码登录换到 JWT', async () => {

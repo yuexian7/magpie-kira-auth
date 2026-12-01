@@ -2,7 +2,7 @@
 //
 // 三种登录方式：
 //   1. 邮箱 + 密码      —— 插件内直接向 Kira 换 JWT（功能最全：模型、用量、签到）
-//   2. 浏览器登录        —— 打开 Kira 登录页，粘回登录令牌（同上，功能最全）
+//   2. 浏览器登录        —— 插件拉起 Chrome 打开 Kira 登录页，自动从页面取令牌（同上，功能最全）
 //   3. API Key          —— 控制台生成的 kira_… 密钥；Kira 的签到接口只认 JWT，所以这种方式不能签到
 //
 // 模型：/api/v1/models 实时拉取，失败时用 catalog.mjs 的内置快照兜底。
@@ -25,6 +25,8 @@ import {
 } from './api.mjs'
 import { NPM, bakedModels, buildModels, mergeLists, toModel } from './models.mjs'
 import { CATALOG } from './catalog.mjs'
+
+import * as browserDefault from './browser.mjs'
 
 export const PROVIDER_ID = 'kira'
 export const PROVIDER_NAME = 'Kira AI'
@@ -680,30 +682,56 @@ function buildMethods(shared) {
     },
     {
       type: 'oauth',
-      label: '浏览器登录（打开 Kira 登录页，粘回登录令牌）',
-      async authorize() {
-        const url = shared.referral() ? REGISTER_PAGE : SIGN_IN_PAGE
-        return {
-          url,
-          instructions:
-            '在打开的页面登录 Kira。登录后回到这里，打开开发者工具（F12）→ Console，输入 localStorage.token 回车，' +
-            '复制输出的整段字符串（以 eyJ 开头），粘贴到下面的输入框。令牌 7 天有效。',
-          method: 'code',
-          async callback(code) {
-            const token = String(code ?? '').trim()
-            if (!token) return { type: 'failed', error: '没有收到登录令牌' }
-            let user
+      label: '浏览器登录（自动取令牌）',
+      // 插件自己拉起 Chrome 打开 Kira 登录页，用户在网页里登录好，
+      // 插件从页面 localStorage 里取令牌并校验——不需要复制粘贴任何东西。
+      async authorize(_inputs = {}, { signal } = {}) {
+        if (!shared.browser.findChrome()) {
+          return {
+            type: 'failed',
+            error:
+              '没找到 Chrome、Edge 或 Brave。装一个 Chromium 内核浏览器再试，' +
+              '或者改用「Kira API Key」登录（API Key 不能自动签到）。'
+          }
+        }
+        const signInUrl = shared.referral() ? REGISTER_PAGE : SIGN_IN_PAGE
+        const harvest = shared.browser.browserSignIn({
+          signInUrl,
+          profile: shared.browser.profileDir(),
+          signal,
+          takeToken: async (token) => {
             try {
-              user = await verifyJWT(token, shared.fetch)
-            } catch (error) {
-              return { type: 'failed', error: explain(error, shared.opts.error_style) }
+              const user = await verifyJWT(token, shared.fetch)
+              if (!user) return null
+              return { user, email: user.email || '' }
+            } catch {
+              // 网页上刚退出登录时 localStorage 里可能还留着旧票，继续等新票
+              return null
             }
-            return {
-              type: 'success',
-              access: token,
-              expires: jwtExpiry(token) || 0,
-              accountId: describeSignIn(user) || 'kira',
-              metadata: { email: user?.email || '', username: user?.username || '' }
+          }
+        })
+        // 宿主不调用 callback 时也不留下未处理的拒绝
+        harvest.catch(() => {})
+        return {
+          url: '',
+          opened: true,
+          method: 'auto',
+          instructions:
+            '已经打开浏览器窗口：在里面登录 Kira（邮箱密码或 Google 都可以），' +
+            '登录成功后插件会自动拿到令牌并关掉窗口，你不用复制任何东西。令牌 7 天有效。',
+          async callback() {
+            try {
+              const result = await harvest
+              const user = result.user || {}
+              return {
+                type: 'success',
+                access: result.token,
+                expires: jwtExpiry(result.token) || 0,
+                accountId: describeSignIn(user) || result.email || 'kira',
+                metadata: { email: user.email || result.email || '', username: user.username || '', browser: 'chrome' }
+              }
+            } catch (error) {
+              return { type: 'failed', error: error?.message || String(error) }
             }
           }
         }
@@ -724,6 +752,8 @@ async function kiraPlugin(input = {}, options = {}) {
   const opts = readOptions(input, options)
   const shared = {
     opts,
+    // 浏览器登录用到的模块（测试可以注入假的，宿主永远传不到这里）
+    browser: options?.browserModule ?? browserDefault,
     referral: makeReferralReader(input, opts.referralFallback),
     fetch: input?.fetch ?? fetch,
     getAuth: async () => null,

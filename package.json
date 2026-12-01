@@ -11,6 +11,7 @@
     "index.mjs",
     "opencode.mjs",
     "opencode2.mjs",
+    "browser.mjs",
     "api.mjs",
     "models.mjs",
     "catalog.mjs",
