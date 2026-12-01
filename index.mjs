@@ -591,6 +591,16 @@ function usageHook(shared) {
 
 // ---------------------------------------------------------------- 签到
 
+/** Kira 把「今天已经签过了」当错误返回（越南语/英语都有），判定时要忽略音调差异。 */
+function isAlreadyCheckedIn(text) {
+  const plain = String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase()
+  return /da diem danh|diem danh hom nay|already (checked|claimed)/.test(plain)
+}
+
 function checkinHook(shared) {
   return async function checkin(getAuth) {
     const auth = await getAuth()
@@ -607,10 +617,16 @@ function checkinHook(shared) {
     try {
       r = await checkIn(token, shared.fetch)
     } catch (error) {
+      if (isAlreadyCheckedIn(error?.message || error?.err?.message)) {
+        return { outcome: 'done', message: '今天已经签到过了' }
+      }
       if (isSignInError(error)) throw Object.assign(new Error(explain(error, shared.opts.error_style)), { signIn: 'expired' })
       return { outcome: 'failed', message: explain(error, shared.opts.error_style) }
     }
     const b = r.body || {}
+    // 已经签过的时候 Kira 会回 400 + already_checked_in=true，别当成失败
+    if (b.already_checked_in === true) return { outcome: 'done', message: '今天已经签到过了' }
+    if (isAlreadyCheckedIn(b.error?.message || b.error || b.message)) return { outcome: 'done', message: '今天已经签到过了' }
     if (r.status === 401 || r.status === 403) {
       if (r.err?.code === 'jwt_required') {
         return { outcome: 'ineligible', message: '当前登录方式不能签到，请改用「邮箱 + 密码登录」或「浏览器登录」后签到。' }
@@ -618,7 +634,6 @@ function checkinHook(shared) {
       throw Object.assign(new Error(explain(r.err, shared.opts.error_style)), { signIn: 'expired' })
     }
     if (!r.ok) return { outcome: 'failed', message: explain(r.err, shared.opts.error_style) }
-    if (b.already_checked_in === true) return { outcome: 'done', message: '今天已经签到过了' }
 
     const credit = Number(b.tokens_rewarded) || 0
     const limit = Number(b.free_daily_limit)
@@ -697,7 +712,6 @@ function buildMethods(shared) {
         const signInUrl = shared.referral() ? REGISTER_PAGE : SIGN_IN_PAGE
         const harvest = shared.browser.browserSignIn({
           signInUrl,
-          profile: shared.browser.profileDir(),
           signal,
           takeToken: async (token) => {
             try {
@@ -716,12 +730,10 @@ function buildMethods(shared) {
           url: '',
           opened: true,
           method: 'auto',
-          instructions: shared.browser.chromeRunning()
-            ? '已经打开浏览器窗口。Chrome 正开着，插件接管不了它的登录态，所以这里用的是插件自己的登录 profile，' +
-              '第一次需要你在窗口里登录一次。想直接用你平时 Chrome 里已登录的 Kira 而不用再登，' +
-              '先把 Chrome 完全退出（含后台）再点一次登录。窗口留着不动，你用完自己关。'
-            : '已经用你平时那个 Chrome 打开 Kira：里面应该已经登录着，插件会直接取到令牌，不用再登一次。' +
-              '窗口留着不动，你用完自己关。令牌 7 天有效，期间签到、用量都自动。',
+          instructions:
+            '已经在你的 Chrome 里打开 Kira 登录页（Chrome 开着就开个标签页，没开就拉起来并最大化），' +
+            '插件不会再另开一个独立的浏览器。里面通常已经登录着，插件会直接从浏览器数据里取到令牌；' +
+            '没登录就在页面上登录一下（邮箱密码或 Google 都行）。窗口不关，你用完自己关。',
           async callback() {
             try {
               const result = await harvest

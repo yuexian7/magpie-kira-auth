@@ -470,6 +470,19 @@ function fakeBrowser({ token = 'h.' + Buffer.from(JSON.stringify({ exp: 41024448
   }
 }
 
+test('checkin：已经签到过（越南语提示）-> done', async () => {
+  const shared = sharedWith({
+    fetch: async () =>
+      jsonRes(
+        { success: false, already_checked_in: true, message: 'Bạn đã điểm danh hôm nay rồi! Hãy quay lại vào ngày mai nhé.' },
+        400
+      )
+  })
+  const out = await checkinHook(shared)(async () => ({ type: 'oauth', access: 'jwt' }))
+  assert.equal(out.outcome, 'done')
+  assert.match(out.message, /已经签到过/)
+})
+
 test('插件：API Key 登录方式无 authorize（原样保存），浏览器登录走自动取票', async () => {
   const seen = []
   const hooks = await kiraPlugin({}, { browserModule: fakeBrowser({ seen }) })

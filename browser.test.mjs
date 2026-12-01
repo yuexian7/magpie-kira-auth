@@ -1,255 +1,68 @@
-// browser.mjs 的离线用例：不启动真浏览器，不联网。
-import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join as joinPath } from 'node:path'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { test } from 'node:test'
 import {
   browserSignIn,
-  chromeArgs,
   chromeCandidates,
   chromeRunning,
-  configRoot,
   defaultChromeUserData,
   findChrome,
-  profileDir,
-  readDevtoolsPort
+  findKiraToken,
+  openKiraPage,
+  readKiraTokens
 } from './browser.mjs'
 
-const tempProfile = () => mkdtempSync(join(tmpdir(), 'kira-browser-test-'))
+const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJpZCI6ImFiYyJ9.c2lnbmF0dXJl'
+
+function varint(n) {
+  const out = []
+  while (n > 127) {
+    out.push((n & 0x7f) | 0x80)
+    n = Math.floor(n / 128)
+  }
+  out.push(n)
+  return Buffer.from(out)
+}
+
+// 照着 Chrome 写 Local Storage 的样子造一份 .log
+function makeLog(token) {
+  const value = Buffer.concat([Buffer.from([1]), Buffer.from(token, 'latin1')])
+  return Buffer.concat([Buffer.from('_https://kiraai.vn\u0000\u0001token', 'latin1'), varint(value.length), value])
+}
+
+function makeUserData(dir, { profile = 'Default', token = JWT } = {}) {
+  const leveldb = join(dir, profile, 'Local Storage', 'leveldb')
+  mkdirSync(leveldb, { recursive: true })
+  writeFileSync(join(leveldb, '000005.log'), makeLog(token))
+  return leveldb
+}
 
 test('浏览器：三个平台都能找到候选可执行文件', () => {
-  const win = chromeCandidates({ ProgramFiles: 'C:\\P', 'ProgramFiles(x86)': 'C:\\P86', LOCALAPPDATA: 'C:\\L' }, 'win32')
-  assert.ok(win.some((p) => p.endsWith('chrome.exe')))
-  assert.ok(win.some((p) => p.endsWith('msedge.exe')))
-  assert.ok(win.every((p) => p.startsWith('C:')))
-
+  const win = chromeCandidates({ PROGRAMFILES: 'C:\\Program Files' }, 'win32')
+  assert.ok(win.some((p) => /Google[\\/]Chrome[\\/]Application[\\/]chrome\.exe$/.test(p)))
+  assert.ok(win.some((p) => /msedge\.exe$/.test(p)))
   const mac = chromeCandidates({}, 'darwin')
   assert.ok(mac.some((p) => p.includes('Google Chrome.app')))
-
   const linux = chromeCandidates({}, 'linux')
   assert.ok(linux.includes('/usr/bin/google-chrome'))
 })
 
 test('浏览器：CHROME_PATH 与 KIRA_BROWSER_PATH 优先', () => {
-  const out = chromeCandidates({ CHROME_PATH: '/opt/my-chrome', KIRA_BROWSER_PATH: '/opt/kira-chrome' }, 'linux')
-  assert.deepEqual(out.slice(0, 2), ['/opt/kira-chrome', '/opt/my-chrome'])
+  const exists = (p) => p === '/custom/chrome'
+  assert.equal(findChrome({ env: { CHROME_PATH: '/custom/chrome' }, exists, platform: 'linux' }), '/custom/chrome')
+  assert.equal(findChrome({ env: { KIRA_BROWSER_PATH: '/custom/chrome' }, exists, platform: 'linux' }), '/custom/chrome')
+  assert.equal(findChrome({ env: { KIRA_BROWSER_PATH: '/nope', CHROME_PATH: '/custom/chrome' }, exists, platform: 'linux' }), '/custom/chrome')
 })
 
 test('浏览器：findChrome 取第一个存在的', () => {
-  const candidates = ['/a', '/b', '/c']
-  assert.equal(findChrome({ candidates, exists: (p) => p === '/b' }), '/b')
-  assert.equal(findChrome({ candidates, exists: () => false }), null)
+  const [first, second] = chromeCandidates({}, 'linux')
+  assert.equal(findChrome({ env: {}, exists: (p) => p === second, platform: 'linux' }), second)
+  assert.equal(findChrome({ env: {}, exists: () => false, platform: 'linux' }), null)
 })
 
-test('浏览器：启动参数带随机调试端口和专属 profile', () => {
-  const args = chromeArgs({ profile: 'P', url: 'https://kiraai.vn/login/' })
-  assert.ok(args.includes('--remote-debugging-port=0'))
-  assert.ok(args.includes('--user-data-dir=P'))
-  assert.equal(args.at(-1), 'https://kiraai.vn/login/')
-  assert.ok(!args.includes('--headless=new'))
-  assert.ok(chromeArgs({ profile: 'P', url: 'u', headless: true }).includes('--headless=new'))
-})
-
-test('浏览器：profile 目录按平台与 KIRA_BROWSER_PROFILE 决定', () => {
-  assert.equal(configRoot({ XDG_CONFIG_HOME: '/x' }, 'linux'), '/x')
-  assert.equal(profileDir({ KIRA_BROWSER_PROFILE: '/tmp/kira-profile' }, 'linux'), '/tmp/kira-profile')
-  assert.match(profileDir({ XDG_CONFIG_HOME: '/x' }, 'linux'), /magpie[\\/]kira-browser-profile$/)
-})
-
-test('浏览器：读 DevToolsActivePort 拿到端口', async () => {
-  const profile = tempProfile()
-  writeFileSync(join(profile, 'DevToolsActivePort'), '61268\n/devtools/browser/abc\n')
-  assert.equal(await readDevtoolsPort(profile, { timeoutMs: 1000 }), 61268)
-  await assert.rejects(readDevtoolsPort(tempProfile(), { timeoutMs: 300 }), /调试端口/)
-})
-
-// 假浏览器：spawn 只记参数，CDP 由假 WebSocket 回应
-function fakeHarness({ tokens = [null, 'eyJhb.eyJleHAiOjQxMDI0NDQ4MDB9.sig'] } = {}) {
-  const profile = tempProfile()
-  writeFileSync(join(profile, 'DevToolsActivePort'), '5000\n/devtools/browser/x\n')
-  const state = { killed: false, spawnArgs: null, evaluated: 0, wsClosed: false }
-  const spawnImpl = (exe, args) => {
-    state.spawnArgs = { exe, args }
-    // 真 Chrome 会在这个 profile 里写下 DevToolsActivePort，这里照着做
-    const dir = (args.find((a) => a.startsWith('--user-data-dir=')) || '').slice('--user-data-dir='.length)
-    if (dir) {
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(join(dir, 'DevToolsActivePort'), '5000\n/devtools/browser/x\n')
-    }
-    return {
-      once: () => {},
-      kill: () => {
-        state.killed = true
-      }
-    }
-  }
-  const fetchImpl = async () => ({
-    ok: true,
-    json: async () => [{ type: 'page', url: 'https://kiraai.vn/login/', webSocketDebuggerUrl: 'ws://127.0.0.1:5000/devtools/page/1' }]
-  })
-  class FakeWebSocket {
-    constructor(url) {
-      this.url = url
-      this.readyState = 0
-      setTimeout(() => {
-        this.readyState = 1
-        this.onopen?.()
-      }, 0)
-    }
-    send(raw) {
-      const msg = JSON.parse(raw)
-      let value = null
-      if (msg.method === 'Runtime.evaluate') {
-        const index = Math.min(state.evaluated++, tokens.length - 1)
-        value = tokens[index]
-      }
-      setTimeout(() => {
-        this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { value } } }) })
-      }, 0)
-    }
-    close() {
-      state.wsClosed = true
-    }
-  }
-  return { profile, state, spawnImpl, fetchImpl, WebSocketImpl: FakeWebSocket }
-}
-
-test('浏览器：等人在网页里登录，取到票后把窗口留给用户', async () => {
-  const harness = fakeHarness()
-  const seen = []
-  const out = await browserSignIn({
-    signInUrl: 'https://kiraai.vn/login/',
-    profile: harness.profile,
-    chrome: '/fake/chrome',
-    preferDefaultProfile: false,
-    pollMs: 5,
-    timeoutMs: 3000,
-    spawnImpl: harness.spawnImpl,
-    fetchImpl: harness.fetchImpl,
-    WebSocketImpl: harness.WebSocketImpl,
-    takeToken: async (token) => {
-      seen.push(token)
-      return { user: { email: 'c@k.vn' }, email: 'c@k.vn' }
-    }
-  })
-  assert.match(out.token, /^eyJhb/)
-  assert.equal(out.email, 'c@k.vn')
-  assert.equal(out.user.email, 'c@k.vn')
-  assert.equal(seen.length, 1)
-  assert.equal(out.keptWindow, true, '取到票后窗口留给用户自己关')
-  assert.equal(harness.state.killed, false, '不该替用户关窗')
-  assert.equal(harness.state.wsClosed, true, '调试连接要断掉')
-  assert.ok(harness.state.spawnArgs.args.includes('--remote-debugging-port=0'))
-})
-
-test('浏览器：验票没通过就继续等新票', async () => {
-  const harness = fakeHarness({ tokens: ['stale', 'fresh'] })
-  let calls = 0
-  const out = await browserSignIn({
-    profile: harness.profile,
-    chrome: '/fake/chrome',
-    preferDefaultProfile: false,
-    pollMs: 5,
-    timeoutMs: 3000,
-    spawnImpl: harness.spawnImpl,
-    fetchImpl: harness.fetchImpl,
-    WebSocketImpl: harness.WebSocketImpl,
-    takeToken: async (token) => {
-      calls++
-      return token === 'fresh' ? { user: null } : null
-    }
-  })
-  assert.equal(out.token, 'fresh')
-  assert.equal(calls, 2)
-})
-
-test('浏览器：没装浏览器时给出可操作的错误', async () => {
-  await assert.rejects(
-    browserSignIn({ chrome: null, findChromeImpl: () => null }),
-    (error) => error.code === 'no_browser' && /Chrome/.test(error.message)
-  )
-})
-
-test('浏览器：窗口被关掉时不再等', async () => {
-  const harness = fakeHarness()
-  const profile = tempProfile()
-  writeFileSync(join(profile, 'DevToolsActivePort'), '5001\n/devtools/browser/y\n')
-  await assert.rejects(
-    browserSignIn({
-      profile,
-      chrome: '/fake/chrome',
-      preferDefaultProfile: false,
-      pollMs: 5,
-      timeoutMs: 2000,
-      spawnImpl: (exe, args) => {
-        const dir = (args.find((a) => a.startsWith('--user-data-dir=')) || '').slice('--user-data-dir='.length)
-        mkdirSync(dir, { recursive: true })
-        writeFileSync(join(dir, 'DevToolsActivePort'), '5001\n/devtools/browser/y\n')
-        return {
-          once: (event, fn) => {
-            if (event === 'exit') setTimeout(fn, 10)
-          },
-          kill: () => {}
-        }
-      },
-      fetchImpl: async () => ({
-        ok: true,
-        json: async () => [{ type: 'page', url: 'https://kiraai.vn/login/', webSocketDebuggerUrl: 'ws://127.0.0.1:5001/devtools/page/1' }]
-      }),
-      WebSocketImpl: harness.WebSocketImpl,
-      takeToken: async () => null
-    }),
-    /关掉/
-  )
-})
-
-test('浏览器：keepWindow=false 时才自己关窗', async () => {
-  const harness = fakeHarness({ tokens: ['t1'] })
-  const out = await browserSignIn({
-    profile: harness.profile,
-    chrome: '/fake/chrome',
-    preferDefaultProfile: false,
-    keepWindow: false,
-    pollMs: 5,
-    timeoutMs: 3000,
-    spawnImpl: harness.spawnImpl,
-    fetchImpl: harness.fetchImpl,
-    WebSocketImpl: harness.WebSocketImpl,
-    takeToken: async () => ({ user: null })
-  })
-  assert.equal(out.keptWindow, false)
-  assert.equal(harness.state.killed, true)
-})
-
-test('浏览器：Chrome 开着就用插件自己的 profile，没开就用你平时那个', async () => {
-  const harness = fakeHarness({ tokens: ['t1'] })
-  const base = {
-    profile: harness.profile,
-    chrome: '/fake/chrome',
-    pollMs: 5,
-    timeoutMs: 3000,
-    spawnImpl: harness.spawnImpl,
-    fetchImpl: harness.fetchImpl,
-    WebSocketImpl: harness.WebSocketImpl,
-    takeToken: async () => ({ user: null })
-  }
-
-  const busy = await browserSignIn({ ...base, chromeRunningImpl: () => true })
-  assert.equal(busy.profileKind, 'plugin')
-  assert.equal(busy.profile, harness.profile)
-
-  harness.state.evaluated = 0
-  const localAppData = mkdtempSync(join(tmpdir(), 'kira-local-'))
-  const free = await browserSignIn({ ...base, chromeRunningImpl: () => false, env: { LOCALAPPDATA: localAppData }, platform: 'win32' })
-  assert.equal(free.profileKind, 'your-chrome')
-  assert.ok(free.profile.startsWith(localAppData), '用默认 Chrome 的 User Data 目录')
-  assert.match(free.profile, /User Data$/)
-  assert.equal(harness.state.killed, false, '窗口还是留给用户')
-})
-
-test('浏览器：默认 Chrome 的 User Data 位置按平台给', () => {
+test('浏览器：Chrome 的 User Data 位置按平台给', () => {
   assert.match(defaultChromeUserData({ LOCALAPPDATA: 'C:\\L' }, 'win32'), /C:\\L[\\/]Google[\\/]Chrome[\\/]User Data/)
   assert.match(defaultChromeUserData({}, 'darwin'), /Library[\\/]Application Support[\\/]Google[\\/]Chrome/)
   assert.match(defaultChromeUserData({}, 'linux'), /google-chrome/)
@@ -267,5 +80,131 @@ test('浏览器：认得出 Chrome 是不是开着', () => {
       }
     }),
     false
+  )
+})
+
+test('浏览器：Chrome 没开就拉起来并最大化，开着就只开个标签页', () => {
+  const spawned = []
+  const ran = []
+  const spawnImpl = (exe, args) => {
+    spawned.push({ exe, args })
+    return { unref() {} }
+  }
+  const runImpl = (cmd, args) => ran.push([cmd, args])
+
+  const fresh = openKiraPage({ url: 'https://kiraai.vn/login/', chrome: '/chrome', running: false, spawnImpl, runImpl, platform: 'win32' })
+  assert.equal(fresh, 'window')
+  assert.equal(spawned.length, 1, '没开的时候才自己拉起来')
+  assert.deepEqual(spawned[0].args, ['--start-maximized', '--new-window', 'https://kiraai.vn/login/'])
+  assert.equal(ran.length, 0)
+
+  const busy = openKiraPage({ url: 'https://kiraai.vn/login/', chrome: '/chrome', running: true, spawnImpl, runImpl, platform: 'win32' })
+  assert.equal(busy, 'tab')
+  assert.equal(spawned.length, 1, 'Chrome 开着时绝不另起一个浏览器')
+  assert.equal(ran.length, 1)
+  assert.deepEqual(ran[0][1], ['/c', 'start', '', 'https://kiraai.vn/login/'])
+})
+
+test('浏览器：能从 Local Storage 里读出 Kira 的令牌', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kira-ud-'))
+  const leveldb = makeUserData(root)
+  assert.deepEqual(readKiraTokens(leveldb), [JWT])
+  const found = findKiraToken(root)
+  assert.equal(found.token, JWT)
+  assert.equal(found.dir, leveldb)
+  assert.equal(findKiraToken(join(root, 'nope')), null, '目录不存在时不炸')
+})
+
+test('浏览器：多个 profile 里挑有令牌的那个', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kira-multi-'))
+  mkdirSync(join(root, 'Profile 1', 'Local Storage', 'leveldb'), { recursive: true })
+  makeUserData(root, { profile: 'Profile 2' })
+  const found = findKiraToken(root)
+  assert.ok(found, '要找得到')
+  assert.match(found.dir, /Profile 2/)
+})
+
+test('浏览器：等到令牌就返回，窗口一直不关', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kira-wait-'))
+  const spawnImpl = (exe, args) => {
+    // 模拟浏览器启动一会儿之后才把令牌写进磁盘
+    setTimeout(() => makeUserData(root), 30)
+    return { unref() {}, kill: () => { throw new Error('不该关窗口') } }
+  }
+  const out = await browserSignIn({
+    signInUrl: 'https://kiraai.vn/login/',
+    userData: root,
+    chrome: '/fake/chrome',
+    chromeRunningImpl: () => false,
+    spawnImpl,
+    runImpl: () => {},
+    platform: 'win32',
+    pollMs: 5,
+    timeoutMs: 5000,
+    takeToken: async () => ({ user: { username: 'u' } })
+  })
+  assert.equal(out.token, JWT)
+  assert.equal(out.mode, 'window')
+  assert.equal(out.keptWindow, true)
+})
+
+test('浏览器：等不到令牌时报错，但依然不关窗口', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kira-timeout-'))
+  let killed = 0
+  const spawnImpl = () => ({ unref() {}, kill: () => (killed += 1) })
+  await assert.rejects(
+    browserSignIn({
+      signInUrl: 'https://kiraai.vn/login/',
+      userData: root,
+      chrome: '/fake/chrome',
+      chromeRunningImpl: () => false,
+      spawnImpl,
+      runImpl: () => {},
+      platform: 'win32',
+      pollMs: 5,
+      timeoutMs: 40,
+      takeToken: async () => ({ user: null })
+    }),
+    /登录页给你留着/
+  )
+  assert.equal(killed, 0, '超时也不关窗口')
+})
+
+test('浏览器：旧票验不过就接着等新票', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kira-verify-'))
+  makeUserData(root, { token: JWT })
+  const fresh = 'eyJhbGciOiJIUzI1NiJ9.eyJpZCI6Im5ldyJ9.bmV3c2ln'
+  const tried = []
+  const out = await browserSignIn({
+    signInUrl: 'https://kiraai.vn/login/',
+    userData: root,
+    chrome: '/fake/chrome',
+    chromeRunningImpl: () => true,
+    spawnImpl: () => {
+      throw new Error('Chrome 开着时不该自己起浏览器')
+    },
+    runImpl: () => {},
+    platform: 'win32',
+    pollMs: 5,
+    timeoutMs: 3000,
+    takeToken: async (token) => {
+      tried.push(token)
+      if (token === JWT) {
+        // 页面里还留着过期的旧票，用户这会儿才登录完
+        setTimeout(() => makeUserData(root, { token: fresh }), 10)
+        return null
+      }
+      return { user: null }
+    }
+  })
+  assert.equal(out.mode, 'tab')
+  assert.equal(out.token, fresh)
+  assert.deepEqual(tried, [JWT, fresh], '旧票只验一次，新票再验')
+})
+
+test('浏览器：没装浏览器时给出可操作的错误', async () => {
+  await assert.rejects(
+    browserSignIn({ signInUrl: 'https://kiraai.vn/login/', findChromeImpl: () => null, chromeRunningImpl: () => false }),
+    (error) => error.code === 'no_browser'
   )
 })
