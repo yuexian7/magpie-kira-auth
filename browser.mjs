@@ -6,8 +6,8 @@
 // 连上之后在这个页面里执行 Runtime.evaluate 读 localStorage.token。
 // 浏览器用一个专属 profile（存在用户配置目录），下次登录时网页会话通常还在，
 // 打开就能直接取到票、随即关窗。
-import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -26,6 +26,39 @@ export function profileDir(env = process.env, platform = process.platform) {
   const custom = env.KIRA_BROWSER_PROFILE
   if (custom) return custom.replace(/^~(?=$|[\\/])/, homedir())
   return join(configRoot(env, platform), "magpie", "kira-browser-profile")
+}
+
+/** 用户平时那个 Chrome 的 User Data 目录（登录态都在这里）。 */
+export function defaultChromeUserData(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const local = env.LOCALAPPDATA || join(homedir(), "AppData", "Local")
+    return join(local, "Google", "Chrome", "User Data")
+  }
+  if (platform === "darwin") return join(homedir(), "Library", "Application Support", "Google", "Chrome")
+  return join(homedir(), ".config", "google-chrome")
+}
+
+/**
+ * Chrome 是不是正开着。占着同一个 User Data 目录的时候，再启动一个 Chrome 只会把网址
+ * 交给已经开着的那个，插件连不上它，所以先看一眼。
+ */
+export function chromeRunning({ run = defaultRun, platform = process.platform, env = process.env } = {}) {
+  try {
+    if (platform === "win32") {
+      const out = run("tasklist", ["/FI", "IMAGENAME eq chrome.exe", "/FO", "CSV"]).toString()
+      return /chrome\.exe/i.test(out)
+    }
+    run("pgrep", ["-x", "chrome"])
+    return true
+  } catch {
+    return false
+  }
+}
+
+const defaultRun = (cmd, args) => {
+  const out = spawnSync(cmd, args, { encoding: "utf8" })
+  if (out.status !== 0) throw new Error("probe failed")
+  return out.stdout || ""
 }
 
 /** 可能装了 Chromium 内核浏览器的地方，按顺序试。 */
@@ -197,6 +230,11 @@ export async function browserSignIn({
   signal,
   takeToken,
   onStatus,
+  preferDefaultProfile = true,
+  keepWindow = true,
+  chromeRunningImpl = chromeRunning,
+  env = process.env,
+  platform = process.platform,
   findChromeImpl = findChrome,
   fetchImpl = fetch,
   WebSocketImpl = globalThis.WebSocket,
@@ -206,8 +244,21 @@ export async function browserSignIn({
   if (!exe) {
     throw Object.assign(new Error("没找到 Chrome、Edge 或 Brave，请先安装，或者改用 API Key 登录"), { code: "no_browser" })
   }
-  mkdirSync(profile, { recursive: true })
-  const child = spawnImpl(exe, chromeArgs({ profile, url: signInUrl, headless }), {
+  // 优先用用户平时那个 Chrome 的 profile：里面已经登录着 Kira / Google，
+  // 打开就不用再登一次。但 Chrome 正开着的时候接管不了它（新进程只会把网址
+  // 交给已经开着的那个），这时退回插件自己的 profile。
+  const busy = preferDefaultProfile ? Boolean(chromeRunningImpl({ platform, env })) : true
+  const activeProfile = preferDefaultProfile && !busy ? defaultChromeUserData(env, platform) : profile
+  const profileKind = activeProfile === profile ? "plugin" : "your-chrome"
+  onStatus?.({ stage: "profile", kind: profileKind, profile: activeProfile })
+  mkdirSync(activeProfile, { recursive: true })
+  // 上一次运行可能留下一个已经失效的 DevToolsActivePort，先清掉
+  try {
+    rmSync(join(activeProfile, "DevToolsActivePort"), { force: true })
+  } catch {
+    /* 没有就算了 */
+  }
+  const child = spawnImpl(exe, chromeArgs({ profile: activeProfile, url: signInUrl, headless }), {
     stdio: "ignore",
     windowsHide: false,
     detached: false
@@ -217,23 +268,33 @@ export async function browserSignIn({
     exited = true
   })
   let cdp
-  const cleanup = () => {
+  let keep = false
+  const cleanup = (force) => {
     try {
       cdp?.close()
     } catch {
       /* 已经断了 */
     }
-    try {
-      child.kill()
-    } catch {
-      /* 已经退了 */
+    if (force || !keep) {
+      try {
+        child.kill()
+      } catch {
+        /* 已经退了 */
+      }
     }
   }
   try {
     onStatus?.({ stage: "opened", browser: exe })
-    const port = await readDevtoolsPort(profile, { timeoutMs: 25000, signal })
+    let port
+    try {
+      port = await readDevtoolsPort(activeProfile, { timeoutMs: 25000, signal })
+    } catch (error) {
+      if (exited) {
+        throw new Error("浏览器没能启动：这个登录 profile 可能已经有一个 Chrome 在运行，把那个窗口关掉再试一次")
+      }
+      throw error
+    }
     cdp = await connectPage(port, { fetchImpl, WebSocketImpl })
-    // 已经有登录态时页面会自己跳走，这里只在必要的时候补一次导航
     await cdp.navigate(signInUrl).catch(() => {})
     const deadline = Date.now() + timeoutMs
     let last
@@ -251,15 +312,25 @@ export async function browserSignIn({
         onStatus?.({ stage: "token" })
         const accepted = await takeToken?.(String(token))
         if (accepted) {
-          cleanup()
-          return { token: String(token), user: accepted.user || null, email: accepted.email || "", browser: exe }
+          // 窗口留给用户自己关：他可能还想在里面看看
+          keep = keepWindow
+          cleanup(!keepWindow)
+          return {
+            token: String(token),
+            user: accepted.user || null,
+            email: accepted.email || "",
+            browser: exe,
+            profile: activeProfile,
+            profileKind,
+            keptWindow: keepWindow
+          }
         }
       }
       await sleep(pollMs)
     }
     throw new Error("等了很久也没等到登录完成，请重新登录一次")
   } finally {
-    cleanup()
+    cleanup(!keep)
   }
 }
 

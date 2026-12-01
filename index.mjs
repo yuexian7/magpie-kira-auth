@@ -716,9 +716,12 @@ function buildMethods(shared) {
           url: '',
           opened: true,
           method: 'auto',
-          instructions:
-            '已经打开浏览器窗口：在里面登录 Kira（邮箱密码或 Google 都可以），' +
-            '登录成功后插件会自动拿到令牌并关掉窗口，你不用复制任何东西。令牌 7 天有效。',
+          instructions: shared.browser.chromeRunning()
+            ? '已经打开浏览器窗口。Chrome 正开着，插件接管不了它的登录态，所以这里用的是插件自己的登录 profile，' +
+              '第一次需要你在窗口里登录一次。想直接用你平时 Chrome 里已登录的 Kira 而不用再登，' +
+              '先把 Chrome 完全退出（含后台）再点一次登录。窗口留着不动，你用完自己关。'
+            : '已经用你平时那个 Chrome 打开 Kira：里面应该已经登录着，插件会直接取到令牌，不用再登一次。' +
+              '窗口留着不动，你用完自己关。令牌 7 天有效，期间签到、用量都自动。',
           async callback() {
             try {
               const result = await harvest

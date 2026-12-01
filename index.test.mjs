@@ -460,6 +460,7 @@ test('插件返回完整 hooks，且模型来自内置目录', async () => {
 function fakeBrowser({ token = 'h.' + Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url') + '.s', fail = null, seen = [] } = {}) {
   return {
     findChrome: () => (fail === 'no-browser' ? null : '/fake/chrome'),
+    chromeRunning: () => Boolean(fail === 'busy'),
     profileDir: () => '/fake/profile',
     browserSignIn: async (args) => {
       seen.push(args)
