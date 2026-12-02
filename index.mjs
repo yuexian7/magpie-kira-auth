@@ -559,7 +559,7 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
   // 2. Kira Model Tokens（订阅送的，不按天刷新）
   if (kiraTokens === null) {
     windows.push({ name: 'Kira Model Tokens', display: '不限量' })
-  } else if (kiraTokens > 0 || !key) {
+  } else if (kiraTokens > 0) {
     windows.push({
       name: 'Kira Model Tokens',
       balance: kiraTokens,
@@ -579,8 +579,7 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
     display: money(walletUsd) + (walletVnd > 0 ? '（' + fmt(walletVnd) + ' VND）' : '')
   })
 
-  // 4. 今天用掉多少 token
-  windows.push({ name: '今日用量', display: '今天用掉 ' + fmt(usedToday) + ' tokens' })
+  // 「今日用量」放在最后一行，紧挨着卡片底部的总余额
 
   // 5. 买过的 token / 次数套餐（没买就不显示）
   for (const item of packages || []) {
@@ -596,7 +595,7 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
     })
   }
 
-  // 6. 签到 + 累计用量
+  // 6. 签到
   if (summary) {
     const bonus = numOr(s.checkinBonus)
     const checked = s.isCheckedInToday === true || s.checkedInToday === true
@@ -604,13 +603,6 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
       windows.push({ name: '签到加成', display: '今日签到 +' + fmt(bonus) + ' tokens', aside: true })
     } else {
       windows.push({ name: '签到', display: checked ? '今日已签到' : '今日未签到', aside: true })
-    }
-    if (numOr(s.totalTokens) > 0) {
-      windows.push({
-        name: '累计用量',
-        display: fmt(s.totalTokens) + ' tokens / ' + fmt(s.totalRequests) + ' 次请求',
-        aside: true
-      })
     }
   } else if (key) {
     windows.push({
@@ -620,16 +612,18 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
     })
   }
 
-  // 总余额：把免费额度剩下的 + Kira tokens 都算上，钱包单独按美元跟在后面
+  // 今日用量放最后：卡片里紧挨着底部那行总余额
+  windows.push({ name: '今日用量', display: '今天用掉 ' + fmt(usedToday) + ' tokens' })
+
+  // 总余额 = Free Model Tokens 剩下的 + 签到送的 + Kira Model Tokens，只报一个 token 数
   const freeLeft = freeLimit === -1 ? 0 : Math.max(0, freeLimit - miniUsed)
-  const totalTokens = freeLimit === -1 ? numOr(kiraTokens) : freeLeft + numOr(kiraTokens)
-  const balanceParts = []
-  balanceParts.push(freeLimit === -1 ? '免费额度不限量' : fmt(totalTokens) + ' tokens（含免费 ' + fmt(freeLeft) + '）')
-  balanceParts.push('钱包 ' + money(walletUsd))
+  const bonusTokens = numOr(s.checkinBonus)
+  const totalTokens =
+    (freeLimit === -1 ? 0 : freeLeft) + bonusTokens + numOr(kiraTokens)
 
   const out = {
     user: profile?.email || profile?.username || '',
-    balance: balanceParts.join(' · '),
+    balance: freeLimit === -1 ? '不限量' : fmt(totalTokens) + ' tokens',
     windows
   }
 

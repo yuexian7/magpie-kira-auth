@@ -234,12 +234,12 @@ function usageBody(summary = {}, freeLimitSettings = {}, extra = {}) {
   return { summary, freeLimitSettings, ...extra }
 }
 
-test('用量卡：三种额度分开显示，总余额含免费额度', () => {
+test('用量卡：三种额度分开显示，总余额 = 免费剩余 + 签到 + Kira tokens', () => {
   const out = buildUsage({
     auth: { type: 'oauth', access: 'jwt' },
     profile: { email: 'a@b.c', balances: { vnd_balance: 26300, token_balance: 1000 } },
     summary: usageBody(
-      { tokensUsedToday: 500, kiraMiniUsedToday: 500, vndBalance: 26300, totalTokens: 9000, totalRequests: 3 },
+      { tokensUsedToday: 500, kiraMiniUsedToday: 500, vndBalance: 26300, checkinBonus: 50000000, totalTokens: 9000, totalRequests: 3 },
       { limitDefault: 150000000 }
     ),
     vndPerUsd: 26300
@@ -254,12 +254,22 @@ test('用量卡：三种额度分开显示，总余额含免费额度', () => {
   assert.equal(wallet.balance, 1, '钱包按美元显示')
   assert.equal(wallet.unit, 'USD')
   assert.equal(wallet.aside, true)
-  const today = out.windows.find((w) => w.name === '今日用量')
-  assert.match(today.display, /今天用掉 500 tokens/)
-  // 总余额 = 免费额度剩下的 + Kira tokens，钱包单独按美元跟在后面
-  assert.match(out.balance, /^150,000,500 tokens（含免费 149,999,500）/, '总余额把免费额度也算进去')
-  assert.match(out.balance, /钱包 \$1\.00/)
+  // 只报一个 token 数：149,999,500 免费剩余 + 50,000,000 签到 + 1,000 Kira
+  assert.equal(out.balance, '200,000,500 tokens')
   assert.equal(out.plan, '订阅套餐')
+})
+
+test('用量卡：今日用量在最后一行，累计用量不再显示', () => {
+  const out = buildUsage({
+    auth: { type: 'oauth', access: 'jwt' },
+    profile: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 0 } },
+    summary: usageBody({ tokensUsedToday: 42, totalTokens: 9000, totalRequests: 3 }, { limitDefault: 150000000 })
+  })
+  const names = out.windows.map((w) => w.name)
+  assert.equal(names[names.length - 1], '今日用量', '今日用量紧挨着卡片底部的总余额')
+  assert.ok(!names.includes('累计用量'))
+  const today = out.windows[out.windows.length - 1]
+  assert.equal(today.display, '今天用掉 42 tokens')
 })
 
 test('用量卡：免费额度按钱包分档', () => {

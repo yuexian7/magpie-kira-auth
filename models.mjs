@@ -27,7 +27,8 @@ function isFreeRow(row) {
 // 标签只放这一条模型特有的信息：免费 / 类型 / 真实折扣。
 // 上下文长度不写在这里——magpie 会按 limit 自己标注（1M 之类）。
 function tagFor(row) {
-  if (isFreeRow(row)) return '免费'
+  // 免费的模型 magpie 自己会标（free: true），这里不再重复写「免费」
+  if (isFreeRow(row)) return ''
   if (row.type === 'video') {
     const cfg = row.video_config || {}
     const secs = cfg.max_seconds ? cfg.max_seconds + ' 秒' : ''
