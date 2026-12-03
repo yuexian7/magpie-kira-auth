@@ -25,7 +25,7 @@ import {
   readKiraError,
   verifyJWT
 } from './api.mjs'
-import { NPM, bakedModels, buildModels, mergeLists, toModel } from './models.mjs'
+import { NPM, bakedModels, buildModels, toModel } from './models.mjs'
 import { CATALOG } from './catalog.mjs'
 
 import * as browserDefault from './browser.mjs'
@@ -135,8 +135,17 @@ function modelsHook(provider, ctx, shared) {
       // 拉不到就沿用已有的模型表（Magpie 会保留上一次的列表）
       return existing
     }
-    const merged = mergeLists(live, shared.catalog)
-    const models = { ...existing, ...buildModels(merged, { vndPerUsd: shared.opts.vnd_per_usd }) }
+
+    // 以实时数据为准：接口返回里没有的模型（下架的、改名换 id 的）一律不再显示，
+    // 免费标记、价格、折扣等标注以及其它模型信息也全部用实时值，
+    // 不再混入内置快照或上一次缓存的旧数据——那样会把下架的模型和过时的价格一直留在列表里。
+    const models = buildModels(live, { vndPerUsd: shared.opts.vnd_per_usd })
+
+    // 接口成功但一个模型都没解析出来（异常空响应）时保留原列表，避免把整张表误清空；
+    // 真正下架的是个别模型，会体现在非空的返回里。
+    if (!Object.keys(models).length) return existing
+
+    // 保留插件自带的语音转写模型（它不是 Kira 的模型，接口里不会返回）
     models[STT_MODEL_ID] = shared.sttModel()
     return models
   })()
@@ -710,6 +719,24 @@ function usageHook(shared) {
   }
 }
 
+// ---------------------------------------------------------------- 续期
+//
+// Kira 发的是 JWT，到期就得重新换。magpie 在票快到点时调这里：用登录时存下的
+// 账号密码再换一张，静默换掉，用户不用管。换不到就让 magpie 保留原来的票——
+// 抛错不会把人踢下线，只有真正 401 才会标成需要重新登录。
+function refreshHook(shared) {
+  return async function refresh(auth) {
+    const meta = auth?.metadata || {}
+    const account = String(meta.account || meta.email || meta.username || '').trim()
+    const password = String(meta.password || '')
+    // 浏览器登录没有密码，换不了新票，原样留着
+    if (!account || !password) return undefined
+    const resp = await loginWithPassword(account, password, shared.fetch)
+    if (!resp?.token) throw new Error('续期失败：Kira 没返回令牌')
+    return { access: resp.token, expires: jwtExpiry(resp.token) || 0 }
+  }
+}
+
 // ---------------------------------------------------------------- 签到
 
 /** Kira 把「今天已经签过了」当错误返回（越南语/英语都有），判定时要忽略音调差异。 */
@@ -812,7 +839,14 @@ function buildMethods(shared) {
           access: resp.token,
           expires: jwtExpiry(resp.token) || 0,
           accountId: describeSignIn(user) || account,
-          metadata: { email: user.email || account, username: user.username || '' }
+          // 密码也存下来：JWT 到期时 auth.refresh 靠它静默换新票，
+          // 每天自动签到才不会因为票过期而失败。
+          metadata: {
+            email: user.email || account,
+            username: user.username || '',
+            account,
+            password
+          }
         }
       }
     },
@@ -927,6 +961,7 @@ async function kiraPlugin(input = {}, options = {}) {
         }
       },
       usage: usageHook(shared),
+      refresh: refreshHook(shared),
       checkin: checkinHook(shared),
       action: actionHook(shared)
     },
@@ -959,6 +994,7 @@ export const _internal = {
   configHook,
   modelsHook,
   usageHook,
+  refreshHook,
   checkinHook,
   actionHook,
   createGatewayFetch,
@@ -971,7 +1007,6 @@ export const _internal = {
   bakedModels,
   buildModels,
   toModel,
-  mergeLists,
   NPM,
   BASE,
   ORIGIN

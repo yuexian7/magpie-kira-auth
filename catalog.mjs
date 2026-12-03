@@ -1,5 +1,5 @@
-// Kira AI 模型目录快照（由 /api/v1/models 生成，2026-12-01）。
-// 列表接口失败时用这份兜底；能连上接口时以接口为准，并自动收录新模型。
+// Kira AI 模型目录快照（由 /api/v1/models 生成，2026-12-04）。
+// 仅作离线/首次加载的兜底；能连上接口时以实时接口为准（下架的模型不会出现，价格与标注也用实时值）。
 // 价格单位：VND / 1M tokens（视频、音频按厂商自己的计费单位，见 ctxUnit / outUnit）。
 export const CATALOG = [
  {
@@ -261,10 +261,10 @@ export const CATALOG = [
   out: 128000,
   ctxUnit: 'tokens',
   outUnit: 'tokens',
-  pin: 7800,
-  pout: 31200,
-  pcr: 780,
-  pcw: 4875,
+  pin: 3900,
+  pout: 15600,
+  pcr: 100,
+  pcw: 0,
   disc: 20,
   tags: [
    '1.0M Tokens Window',
@@ -331,10 +331,10 @@ export const CATALOG = [
   out: 384000,
   ctxUnit: 'tokens',
   outUnit: 'tokens',
-  pin: 34320,
-  pout: 102960,
-  pcr: 2145,
-  pcw: 13403,
+  pin: 17160,
+  pout: 51480,
+  pcr: 700,
+  pcw: 0,
   disc: 20,
   tags: [
    'Coding',
@@ -356,10 +356,10 @@ export const CATALOG = [
   out: 384000,
   ctxUnit: 'tokens',
   outUnit: 'tokens',
-  pin: 8055,
-  pout: 32219,
-  pcr: 200,
-  pcw: 4875,
+  pin: 4030,
+  pout: 16120,
+  pcr: 100,
+  pcw: 0,
   disc: 30,
   tags: [
    'Beta',
@@ -381,39 +381,15 @@ export const CATALOG = [
   out: 384000,
   ctxUnit: 'tokens',
   outUnit: 'tokens',
-  pin: 8055,
-  pout: 32219,
-  pcr: 200,
+  pin: 4030,
+  pout: 16120,
+  pcr: 100,
   pcw: 0,
   disc: 10,
   tags: [
    'Fast'
   ],
   promo: '2026-11-03T16:59:00.000Z'
- },
- {
-  id: 'deepseek-v4.1-flash-1017-free',
-  name: 'DeepSeek V4.1 Flash 1017 Free',
-  type: 'chat',
-  group: 'DeepSeek',
-  free: true,
-  input: [
-   'text',
-   'image'
-  ],
-  ctx: 1000000,
-  out: 384000,
-  ctxUnit: 'tokens',
-  outUnit: 'tokens',
-  pin: 8055,
-  pout: 32219,
-  pcr: 200,
-  pcw: 0,
-  disc: 99,
-  tags: [
-   'Fast'
-  ],
-  promo: '2026-11-27T16:59:00.000Z'
  },
  {
   id: 'deepseek-v4.1-flash-sale',
@@ -429,8 +405,8 @@ export const CATALOG = [
   out: 128000,
   ctxUnit: 'tokens',
   outUnit: 'tokens',
-  pin: 8000,
-  pout: 32000,
+  pin: 4000,
+  pout: 16000,
   pcr: 250,
   pcw: 0,
   disc: 80,
@@ -820,6 +796,30 @@ export const CATALOG = [
    'AI tốc độ cao'
   ],
   promo: '2026-11-03T16:59:00.000Z'
+ },
+ {
+  id: 'glm-5.4',
+  name: 'Z.ai: GLM 5.4',
+  type: 'chat',
+  group: 'GLM',
+  free: false,
+  input: [
+   'text',
+   'image',
+   'video'
+  ],
+  ctx: 1048576,
+  out: 131072,
+  ctxUnit: 'tokens',
+  outUnit: 'tokens',
+  pin: 36400,
+  pout: 114400,
+  pcr: 7280,
+  pcw: 45500,
+  disc: 10,
+  tags: [
+   'Vip'
+  ]
  },
  {
   id: 'gpt-5.4-nano',
@@ -1276,6 +1276,29 @@ export const CATALOG = [
   promo: '2026-11-03T16:59:00.000Z'
  },
  {
+  id: 'inkling-2-small',
+  name: 'Inkling 2 Small',
+  type: 'chat',
+  group: 'Khác',
+  free: false,
+  input: [
+   'text',
+   'image'
+  ],
+  ctx: 1048576,
+  out: 524288,
+  ctxUnit: 'tokens',
+  outUnit: 'tokens',
+  pin: 1950,
+  pout: 6500,
+  pcr: 390,
+  pcw: 2438,
+  disc: 10,
+  tags: [
+   'small'
+  ]
+ },
+ {
   id: 'jev-1.14',
   name: 'Jev 1.14',
   type: 'chat',
@@ -1696,8 +1719,8 @@ export const CATALOG = [
   promo: '2026-11-03T16:59:00.000Z'
  },
  {
-  id: 'longcat-2.5-sale',
-  name: 'Meituan: LongCat 2.5 Sale',
+  id: 'longcat-2.5',
+  name: 'Meituan: LongCat 2.5',
   type: 'chat',
   group: 'Khác',
   free: false,
@@ -2030,12 +2053,36 @@ export const CATALOG = [
   pout: 17160,
   pcr: 429,
   pcw: 0,
-  disc: 80,
+  disc: 70,
   tags: [
    'Vision',
    'Flash'
   ],
   promo: '2026-11-03T16:59:00.000Z'
+ },
+ {
+  id: 'mistral-large',
+  name: 'Mistral Large 4',
+  type: 'chat',
+  group: 'Mistral',
+  free: false,
+  input: [
+   'text',
+   'image'
+  ],
+  ctx: 128000,
+  out: 64000,
+  ctxUnit: 'tokens',
+  outUnit: 'tokens',
+  pin: 52000,
+  pout: 156000,
+  pcr: 10400,
+  pcw: 65000,
+  disc: 10,
+  status: 'maintenance',
+  tags: [
+   'Vip'
+  ]
  },
  {
   id: 'muse-glimmer',
@@ -2063,8 +2110,8 @@ export const CATALOG = [
   promo: '2026-11-03T16:59:00.000Z'
  },
  {
-  id: 'nemotron-3-ultra-sale',
-  name: 'Nemotron 3 Ultra Sale',
+  id: 'nemotron-3-ultra',
+  name: 'Nemotron 3 Ultra 550b a55b',
   type: 'chat',
   group: 'Kira',
   free: false,
@@ -2080,7 +2127,7 @@ export const CATALOG = [
   pout: 100000,
   pcr: 500,
   pcw: 0,
-  disc: 80,
+  disc: 10,
   tags: [
    'Sale'
   ],
@@ -2133,8 +2180,8 @@ export const CATALOG = [
   promo: '2026-11-03T16:59:00.000Z'
  },
  {
-  id: 'nemotron-3.5-super-vl-sale',
-  name: 'Nemotron 3.5 Super VL Sale',
+  id: 'nemotron-3.5-super-vl',
+  name: 'Nemotron 3.5 Super VL',
   type: 'chat',
   group: 'Khác',
   free: false,
@@ -2150,9 +2197,8 @@ export const CATALOG = [
   pout: 100000,
   pcr: 500,
   pcw: 0,
-  disc: 80,
+  disc: 10,
   tags: [
-   'Sale',
    'Vision'
   ],
   promo: '2026-11-02T17:00:00.000Z'

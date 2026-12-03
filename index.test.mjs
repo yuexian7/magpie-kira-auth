@@ -22,7 +22,6 @@ const {
   systemOne,
   videoResult,
   buildModels,
-  mergeLists,
   NPM,
   BASE,
   ORIGIN
@@ -157,7 +156,7 @@ test('config hook 用 ??= 声明 provider 且带 decide', () => {
   assert.equal(cfg2.provider[PROVIDER_ID].name, 'Mine', '不覆盖用户已配置的 provider')
 })
 
-test('models hook 合并实时模型（含新模型）', async () => {
+test('models hook 以实时列表为准：下架的旧模型不再显示，标注与价格用实时值', async () => {
   const shared = sharedWith({
     catalog: [
       { id: 'old-1', name: 'Old', type: 'chat', input_types: ['text'], price_input_vnd: 1000, input_limit: 128000 },
@@ -174,12 +173,20 @@ test('models hook 合并实时模型（含新模型）', async () => {
     }
   })
   const models = await modelsHook({ models: { seed: { id: 'seed' } } }, { auth: { type: 'api', key: 'k' } }, shared)
-  assert.equal(models['old-1'].name, 'Old renaming')
-  assert.equal(models['old-1'].free, true)
+  assert.equal(models['old-1'].name, 'Old renaming', '名称等标注用实时值')
+  assert.equal(models['old-1'].free, true, '免费标记用实时值')
+  assert.equal(models['old-1'].cost.input, Number((2000 / 26300).toFixed(6)), '价格用实时值，不沿用内置快照')
   assert.ok(models['brand-new'], '新模型要收进来')
-  assert.ok(models['old-2'], '接口里没有但快照里有的要保留')
-  assert.ok(models.seed, 'provider.models 里原有的要保留')
-  assert.ok(models[STT_MODEL_ID])
+  assert.equal(models['old-2'], undefined, '接口里没有、只在快照里的模型要删掉')
+  assert.equal(models.seed, undefined, '上次缓存里接口不再返回的模型也要删掉')
+  assert.ok(models[STT_MODEL_ID], '自带的语音转写模型仍保留')
+})
+
+test('models hook 接口成功但空列表时保留原列表，不清空整张表', async () => {
+  const shared = sharedWith({ fetch: async () => jsonRes({ data: [] }) })
+  const existing = { keep: { id: 'keep', name: 'Keep' } }
+  const models = await modelsHook({ models: existing }, { auth: { type: 'api', key: 'k' } }, shared)
+  assert.equal(models, existing)
 })
 
 test('models hook 拉取失败时返回已有列表', async () => {
@@ -218,13 +225,6 @@ test('模型分类：图片、视频、语音、决策', () => {
   assert.equal(m['jev-1.14'].decides, true)
   assert.equal(m['free-one'].free, true)
   assert.equal(m['free-one'].tool_call, true)
-})
-
-test('mergeLists 后者优先', () => {
-  const out = mergeLists([{ id: 'a', name: 'live' }], [{ id: 'a', name: 'baked' }, { id: 'b', name: 'only-baked' }])
-  const map = new Map(out.map((r) => [r.id, r]))
-  assert.equal(map.get('a').name, 'live')
-  assert.ok(map.get('b'))
 })
 
 // ---------------------------------------------------------------- usage
@@ -517,7 +517,7 @@ test('插件返回完整 hooks，且模型来自内置目录', async () => {
   await hooks.config(cfg)
   const models = cfg.provider[PROVIDER_ID].models
   assert.ok(Object.keys(models).length > 100, '内置目录应有 100+ 模型')
-  assert.ok(models['deepseek-v4.1-flash-1017-free'].free)
+  assert.ok(models['kira-3.5-pro'], '内置目录应包含当前在架的模型')
   assert.ok(models[STT_MODEL_ID])
 
   const loader = await hooks.auth.loader(async () => ({ type: 'api', key: 'kira_x' }))
@@ -637,4 +637,22 @@ test('插件：邮箱密码登录换到 JWT', async () => {
   assert.equal(out.access, jwt)
   assert.equal(out.accountId, 'u@k.vn')
   assert.equal(out.expires, 4102444800000)
+  // 密码留着给 auth.refresh 续期用
+  assert.equal(out.metadata.password, 'p')
+  assert.equal(out.metadata.account, 'u@k.vn')
+})
+
+test('插件：JWT 到期时用存下的密码静默续期', async () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url')
+  const fresh = 'n.' + payload + '.s'
+  const hooks = await kiraPlugin({ fetch: async () => jsonRes({ token: fresh, user: { email: 'u@k.vn' } }) }, {})
+  assert.equal(typeof hooks.auth.refresh, 'function')
+
+  // 存了密码：换到新票
+  const renewed = await hooks.auth.refresh({ type: 'oauth', access: 'old', metadata: { account: 'u@k.vn', password: 'p' } })
+  assert.equal(renewed.access, fresh)
+  assert.equal(renewed.expires, 4102444800000)
+
+  // 浏览器登录没有密码：原样留着，不抛错
+  assert.equal(await hooks.auth.refresh({ type: 'oauth', access: 'old', metadata: { browser: 'chrome' } }), undefined)
 })

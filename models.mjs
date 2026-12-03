@@ -176,11 +176,3 @@ export function buildModels(list, opts = {}) {
 export function bakedModels(opts = {}) {
   return buildModels(CATALOG, opts)
 }
-
-// 把接口/快照两份合起来：以接口为准，快照里多出来的也保留（接口挂了也只少几个新模型）
-export function mergeLists(live, fallback) {
-  const map = new Map()
-  for (const row of fallback || []) if (row && row.id) map.set(String(row.id), row)
-  for (const row of live || []) if (row && row.id) map.set(String(row.id), row)
-  return [...map.values()]
-}
