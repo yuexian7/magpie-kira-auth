@@ -11,7 +11,7 @@
 
 ```bash
 # 从本仓库装（本地路径也可以）
-magpie plugin add https://github.com/yuexian777/magpie-kira-auth
+magpie plugin add https://github.com/yuexian7/magpie-kira-auth
 
 # 或者装了源码之后按路径装
 magpie plugin add ./magpie-kira-auth
