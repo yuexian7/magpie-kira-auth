@@ -629,6 +629,20 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
     })
   }
 
+  // 浏览器登录的令牌还剩几天：Kira 不给刷新令牌，插件只能从浏览器里捡新票，
+  // 到期前在 Chrome 里登录一次 kiraai.vn 就能自动续上——写在卡上，别让人莫名其妙掉线。
+  if (!key && auth?.metadata?.browser && Number(auth.expires) > 0) {
+    const days = Math.ceil((Number(auth.expires) - Date.now()) / 86400000)
+    windows.push({
+      name: '登录令牌',
+      display:
+        days > 0
+          ? '还剩 ' + days + ' 天（到期前在 Chrome 里登录一次 kiraai.vn 即可自动续上）'
+          : '已过期，请在 Providers → Kira AI 里重新登录',
+      aside: true
+    })
+  }
+
   // 今日用量放最后：卡片里紧挨着底部那行总余额
   windows.push({ name: '今日用量', display: '今天用掉 ' + fmt(usedToday) + ' tokens' })
 

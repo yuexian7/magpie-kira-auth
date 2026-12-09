@@ -752,6 +752,29 @@ test('续期：提前一小时续，浏览器登录才碰得上网页里的新�
   assert.equal(hooks.auth.refreshLead, 60 * 60 * 1000)
 })
 
+test('用量卡：浏览器登录写出令牌还剩几天', async () => {
+  const exp = Date.now() + 3 * 86400000
+  const out = buildUsage({
+    auth: { type: 'oauth', access: 'jwt', expires: exp, metadata: { browser: 'chrome', email: 'u@k.vn' } },
+    profile: { email: 'u@k.vn', balances: {} },
+    summary: {},
+    settings: {},
+    packages: []
+  })
+  const line = out.windows.find((w) => w.name === '登录令牌')
+  assert.ok(line, '有「登录令牌」一行')
+  assert.match(line.display, /还剩 3 天/)
+  // 邮箱密码登录不写这行：它自己能续
+  const pw = buildUsage({
+    auth: { type: 'oauth', access: 'jwt', expires: exp, metadata: { account: 'u@k.vn', password: 'p' } },
+    profile: { email: 'u@k.vn', balances: {} },
+    summary: {},
+    settings: {},
+    packages: []
+  })
+  assert.equal(pw.windows.some((w) => w.name === '登录令牌'), false)
+})
+
 test('STT 模型：id 带 transcribe（Magpie 靠它归到语音转文字），且不算对话模型', () => {
   const m = sttModel()
   assert.equal(m.id, STT_MODEL_ID)
