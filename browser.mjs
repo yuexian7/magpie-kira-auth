@@ -146,8 +146,14 @@ function snappy(src) {
 
 function blockEntries(raw) {
   const entries = []
-  if (raw.length < 5) return entries
-  const body = raw.subarray(0, raw.length - 4)
+  if (raw.length < 8) return entries
+  // leveldb 的 block 尾部是 restart 数组：若干 4 字节偏移 + 一个 4 字节的个数。
+  // 早先只按「最后 4 字节」剥，数组剩下的那截会被当成条目解析，尾部全是垃圾键，
+  // 值也就跟着串位了。这里按个数把整段剥掉。
+  const restarts = raw.readUInt32LE(raw.length - 4)
+  const tail = 4 + 4 * restarts
+  if (tail >= raw.length) return entries
+  const body = raw.subarray(0, raw.length - tail)
   let p = 0
   let key = Buffer.alloc(0)
   while (p < body.length) {
@@ -170,15 +176,23 @@ function blockEntries(raw) {
 function readTable(buf) {
   const out = []
   if (buf.length < 48) return out
+  // leveldb 的 footer 最后 48 字节：先是 metaindex handle，再是 index handle
+  // （各一对 varint），然后是 padding 和 8 字节 magic。要的是后面那对 index——
+  // 早先读成第一对（metaindex），合并过的 .ldb 里一个条目都读不出来，
+  // 只能在还没合并的 .log 里碰运气。
   const footer = buf.subarray(buf.length - 48)
   let p = 0
   let off
   let size
   ;[off, p] = varint(footer, p)
   ;[size, p] = varint(footer, p)
+  ;[off, p] = varint(footer, p)
+  ;[size, p] = varint(footer, p)
   const readBlock = (offset, length) => {
-    const raw = buf.subarray(offset, offset + length)
-    if (raw.length < 6) return Buffer.alloc(0)
+    // BlockHandle 的 size 不含末尾那 5 字节（4 CRC + 1 压缩类型），要自己加上，
+    // 否则整段都往前错 5 字节，restart 数组和最后一条都读歪。
+    const raw = buf.subarray(offset, offset + length + 5)
+    if (raw.length < 11) return Buffer.alloc(0)
     const type = raw[raw.length - 5]
     const body = raw.subarray(0, raw.length - 5)
     try {
@@ -240,6 +254,9 @@ export function readKiraTokens(leveldbDir, options = {}) {
     return []
   }
   const files = names.filter((n) => /\.(ldb|log)$/.test(n)).sort().reverse()
+  // 只看某个站点的键：leveldb 的值里全是各种站点的 JWT，不筛的话会给出一堆
+  // 别家的票，续期那边还得挨个拿去 Kira 验。
+  const origin = typeof options.origin === 'string' && options.origin ? Buffer.from(options.origin, 'latin1') : null
   const tokens = []
   for (const name of files) {
     let buf
@@ -248,7 +265,7 @@ export function readKiraTokens(leveldbDir, options = {}) {
     } catch {
       continue
     }
-    const values = name.endsWith('.ldb') ? readTable(buf).map(([, v]) => v) : readLog(buf)
+    const values = name.endsWith('.ldb') ? readTable(buf).filter(([k]) => !origin || k.includes(origin)).map(([, v]) => v) : readLog(buf)
     for (const value of values) {
       const hit = JWT.exec(decodeValue(value))
       if (hit && !tokens.includes(hit[0])) tokens.push(hit[0])

@@ -39,7 +39,11 @@ const DASHBOARD_PAGE = ORIGIN + '/dashboard/'
 const REGISTER_PAGE = ORIGIN + '/?ref=yuexian777'
 
 // 语音转写：Kira 没有 /audio/transcriptions 接口，用能听音频的对话模型代转。
-export const STT_MODEL_ID = 'kira-speech-to-text'
+// 模型 id 里必须带 transcribe：Magpie 是按 id 里的关键词把插件的模型归到
+// 「语音转文字」一栏的（catalog.ServesOf），叫别的名字它只会当成普通对话模型。
+export const STT_MODEL_ID = 'kira-transcribe'
+// 0.4.x 用过的 id：老设置里写了它的请求照旧认。
+export const STT_MODEL_LEGACY_ID = 'kira-speech-to-text'
 const STT_UPSTREAM_MODEL = 'gemini-4-neon'
 
 const DEFAULTS = { referral: true, error_style: 'explain', vnd_per_usd: DEFAULT_VND_PER_USD }
@@ -161,7 +165,10 @@ function sttModel() {
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: { context: 32768, output: 4096 },
-    modalities: { input: ['audio'], output: ['text'] },
+    // 输出一个都不写 true：这不是对话模型。Magpie 拿「有没有说过某种输出」
+    // 决定要不要把它放进 Agent 的模型列表（pluginTalks）——全 false 就不会
+    // 出现；而「语音转文字」那一栏直接读插件的模型表，照样选得到。
+    modalities: { input: ['audio'], output: [] },
     reasoning: false,
     tool_call: false,
     attachment: true,
@@ -171,7 +178,7 @@ function sttModel() {
       attachment: true,
       toolcall: false,
       input: { text: false, image: false, audio: true, video: false, pdf: false },
-      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: false, image: false, audio: false, video: false, pdf: false },
       interleaved: false
     },
     release_date: '',
@@ -290,7 +297,8 @@ async function transcribe(init, token, shared) {
     return errorResponse(400, { status: 400, code: 'invalid_request_error', message: '缺少音频文件（字段名 file）' }, shared.opts.error_style)
   }
   const requested = String(form.get('model') || '')
-  const upstream = requested && requested !== STT_MODEL_ID ? requested : STT_UPSTREAM_MODEL
+  const ours = !requested || requested === STT_MODEL_ID || requested === STT_MODEL_LEGACY_ID
+  const upstream = ours ? STT_UPSTREAM_MODEL : requested
   const buf = Buffer.from(await file.arrayBuffer())
   const b64 = buf.toString('base64')
   const mime = String(file.type || 'audio/wav')
@@ -721,20 +729,81 @@ function usageHook(shared) {
 
 // ---------------------------------------------------------------- 续期
 //
-// Kira 发的是 JWT，到期就得重新换。magpie 在票快到点时调这里：用登录时存下的
-// 账号密码再换一张，静默换掉，用户不用管。换不到就让 magpie 保留原来的票——
-// 抛错不会把人踢下线，只有真正 401 才会标成需要重新登录。
+// Kira 发的是 JWT（7 天），既没有 refresh_token，也没有滑动续期：/api/auth/me
+// 只回用户资料，不回新票。所以 magpie 在票快到点时调这里，两条路各自想办法：
+//   · 邮箱 + 密码登录：登录时密码留在登录记录里，这里静默再登一次，换一张新票。
+//   · 浏览器登录：密码没留下，但浏览器的 Local Storage 本来也是发令牌的地方——
+//     只要你在 Chrome 里重新登录过 kiraai.vn，那里就有一张更新的票，捡回来就行。
+// 两条路都换不到就返回 undefined：magpie 保留原来的票继续用，下次再试。
+// 抛错不会把人踢下线，只有 Kira 真的回了 401 才算过期。
+//
+// 提前量给足 1 小时（magpie 默认只提前 5 分钟）：浏览器登录靠的是「你什么时候
+// 在网页上登录过」，多试几次才碰得上新票；票过期之后 magpie 也还在重试，
+// 你在浏览器里重新登录一下，下一次续期就把账号救回来了。
+const RENEW_LEAD = 60 * 60 * 1000
+
 function refreshHook(shared) {
   return async function refresh(auth) {
     const meta = auth?.metadata || {}
     const account = String(meta.account || meta.email || meta.username || '').trim()
     const password = String(meta.password || '')
-    // 浏览器登录没有密码，换不了新票，原样留着
-    if (!account || !password) return undefined
-    const resp = await loginWithPassword(account, password, shared.fetch)
-    if (!resp?.token) throw new Error('续期失败：Kira 没返回令牌')
-    return { access: resp.token, expires: jwtExpiry(resp.token) || 0 }
+    if (account && password) {
+      const resp = await loginWithPassword(account, password, shared.fetch)
+      if (!resp?.token) throw new Error('续期失败：Kira 没返回令牌')
+      return { access: resp.token, expires: jwtExpiry(resp.token) || 0 }
+    }
+    return (await harvestBrowserToken(shared, tokenOf(auth), meta)) || undefined
   }
+}
+
+// harvestBrowserToken 从浏览器（Chrome / Edge / Brave 的 Local Storage）里捡一张
+// 比当前更新的 Kira 票：必须还没过期、Kira 认它，而且如果是别的 Kira 账号就跳过
+// ——续期不能把账号串了。读不到就回 null，交给调用方保留原来的票。
+async function harvestBrowserToken(shared, current, meta) {
+  const br = shared.browser
+  if (!br || typeof br.findKiraToken !== 'function') return null
+  let userData = ''
+  try {
+    userData = typeof br.defaultChromeUserData === 'function' ? br.defaultChromeUserData() : ''
+  } catch {
+    return null
+  }
+  if (!userData) return null
+
+  const tokens = []
+  const put = (t) => {
+    if (typeof t === 'string' && t && t !== current && !tokens.includes(t)) tokens.push(t)
+  }
+  try {
+    const dirs = typeof br.localStorageDirs === 'function' ? br.localStorageDirs(userData) : []
+    for (const dir of dirs) {
+      const found = typeof br.readKiraTokens === 'function' ? br.readKiraTokens(dir, { origin: 'kiraai.vn' }) : []
+      for (const t of found || []) put(t)
+    }
+    if (!tokens.length) put(br.findKiraToken(userData, { origin: 'kiraai.vn' })?.token)
+  } catch {
+    return null
+  }
+
+  const now = Date.now()
+  const ranked = tokens
+    .map((token) => ({ token, expires: jwtExpiry(token) || 0 }))
+    .filter((x) => !x.expires || x.expires > now)
+    .sort((a, b) => b.expires - a.expires)
+  const want = String(meta?.email || meta?.account || '').trim().toLowerCase()
+  for (const cand of ranked.slice(0, 3)) {
+    let user = null
+    try {
+      user = await verifyJWT(cand.token, shared.fetch)
+    } catch {
+      continue // 网页上刚退出登录时 localStorage 里可能还留着旧票
+    }
+    if (!user) continue
+    const got = String(user.email || user.username || '').trim().toLowerCase()
+    if (want && got && got !== want) continue
+    return { access: cand.token, expires: cand.expires || jwtExpiry(cand.token) || 0 }
+  }
+  return null
 }
 
 // ---------------------------------------------------------------- 签到
@@ -962,6 +1031,8 @@ async function kiraPlugin(input = {}, options = {}) {
       },
       usage: usageHook(shared),
       refresh: refreshHook(shared),
+      // 提前一小时续期，理由见「续期」那段：浏览器登录要靠多试几次碰上网页里的新票
+      refreshLead: RENEW_LEAD,
       checkin: checkinHook(shared),
       action: actionHook(shared)
     },
@@ -983,6 +1054,9 @@ export const _internal = {
   PROVIDER_ID,
   PROVIDER_NAME,
   STT_MODEL_ID,
+  STT_MODEL_LEGACY_ID,
+  RENEW_LEAD,
+  harvestBrowserToken,
   DEFAULTS,
   readOptions,
   makeReferralReader,

@@ -21,6 +21,7 @@ const {
   createGatewayFetch,
   systemOne,
   videoResult,
+  sttModel,
   buildModels,
   NPM,
   BASE,
@@ -653,6 +654,111 @@ test('插件：JWT 到期时用存下的密码静默续期', async () => {
   assert.equal(renewed.access, fresh)
   assert.equal(renewed.expires, 4102444800000)
 
-  // 浏览器登录没有密码：原样留着，不抛错
-  assert.equal(await hooks.auth.refresh({ type: 'oauth', access: 'old', metadata: { browser: 'chrome' } }), undefined)
+  // 浏览器登录没有密码、浏览器里也没有更新的票：原样留着，不抛错
+  const viaBrowser = await kiraPlugin(
+    { fetch: async () => jsonRes({ token: fresh, user: { email: 'u@k.vn' } }) },
+    { browserModule: fakeBrowser() }
+  )
+  assert.equal(
+    await viaBrowser.auth.refresh({ type: 'oauth', access: 'old', metadata: { browser: 'chrome' } }),
+    undefined
+  )
+})
+
+// ---------------------------------------------------------------- 浏览器登录续期
+
+const jwtFor = (exp, tag = 'x') =>
+  tag + '.' + Buffer.from(JSON.stringify({ exp })).toString('base64url') + '.s'
+
+// 只认表里的令牌的 /api/auth/me：不在表里就当过期
+function authMeFetch(byToken) {
+  return async (url, init) => {
+    const token = String(init?.headers?.Authorization || '').replace(/^Bearer /, '')
+    const email = byToken[token]
+    if (!email) return jsonRes({ error: { code: 'invalid_or_expired_token', message: 'expired' } }, 401)
+    return jsonRes({ user: { email, username: email.split('@')[0] } })
+  }
+}
+
+// 浏览器里的 Local Storage（真模块读的是 Chrome 的 leveldb）
+function browserWithTokens(tokens, { userData = '/fake/userdata' } = {}) {
+  return {
+    findChrome: () => '/fake/chrome',
+    defaultChromeUserData: () => userData,
+    localStorageDirs: () => ['/fake/userdata/Default/Local Storage/leveldb'],
+    readKiraTokens: () => tokens,
+    findKiraToken: () => (tokens.length ? { token: tokens[0], dir: 'd' } : null)
+  }
+}
+
+test('续期：浏览器登录捡回浏览器里的新票', async () => {
+  const current = jwtFor(4102444700, 'cur')
+  const fresh = jwtFor(4102444800, 'new')
+  const hooks = await kiraPlugin(
+    { fetch: authMeFetch({ [current]: 'u@k.vn', [fresh]: 'u@k.vn' }) },
+    { browserModule: browserWithTokens([fresh, current]) }
+  )
+  const out = await hooks.auth.refresh({
+    type: 'oauth',
+    access: current,
+    metadata: { email: 'u@k.vn', browser: 'chrome' }
+  })
+  assert.equal(out.access, fresh)
+  assert.equal(out.expires, 4102444800000)
+})
+
+test('续期：浏览器里没有更新的票就原样留着', async () => {
+  const current = jwtFor(4102444800, 'cur')
+  const hooks = await kiraPlugin(
+    { fetch: authMeFetch({ [current]: 'u@k.vn' }) },
+    { browserModule: browserWithTokens([current]) }
+  )
+  assert.equal(
+    await hooks.auth.refresh({ type: 'oauth', access: current, metadata: { email: 'u@k.vn', browser: 'chrome' } }),
+    undefined
+  )
+})
+
+test('续期：浏览器里是别的 Kira 账号就不串号', async () => {
+  const current = jwtFor(4102444700, 'cur')
+  const other = jwtFor(4102444800, 'oth')
+  const hooks = await kiraPlugin(
+    { fetch: authMeFetch({ [current]: 'u@k.vn', [other]: 'someone@k.vn' }) },
+    { browserModule: browserWithTokens([other]) }
+  )
+  assert.equal(
+    await hooks.auth.refresh({ type: 'oauth', access: current, metadata: { email: 'u@k.vn', browser: 'chrome' } }),
+    undefined
+  )
+})
+
+test('续期：过期的票不采用，没有浏览器模块也不报错', async () => {
+  const current = jwtFor(4102444700, 'cur')
+  const stale = jwtFor(1000, 'old')
+  const hooks = await kiraPlugin(
+    { fetch: authMeFetch({ [current]: 'u@k.vn', [stale]: 'u@k.vn' }) },
+    { browserModule: browserWithTokens([stale]) }
+  )
+  assert.equal(
+    await hooks.auth.refresh({ type: 'oauth', access: current, metadata: { email: 'u@k.vn', browser: 'chrome' } }),
+    undefined
+  )
+  const plain = await kiraPlugin({ fetch: authMeFetch({}) }, { browserModule: {} })
+  assert.equal(await plain.auth.refresh({ type: 'oauth', access: 'x', metadata: { browser: 'chrome' } }), undefined)
+})
+
+test('续期：提前一小时续，浏览器登录才碰得上网页里的新票', async () => {
+  const hooks = await kiraPlugin({ fetch: authMeFetch({}) }, { browserModule: fakeBrowser() })
+  assert.equal(hooks.auth.refreshLead, 60 * 60 * 1000)
+})
+
+test('STT 模型：id 带 transcribe（Magpie 靠它归到语音转文字），且不算对话模型', () => {
+  const m = sttModel()
+  assert.equal(m.id, STT_MODEL_ID)
+  assert.match(m.id, /transcribe/)
+  assert.equal(m.api.id, 'gemini-4-neon')
+  assert.equal(m.capabilities.input.audio, true)
+  assert.equal(m.capabilities.input.text, false)
+  // 输出一个 true 都没有：Magpie 不会把它挂到 Agent 的模型列表里
+  assert.ok(Object.values(m.capabilities.output).every((v) => v === false))
 })

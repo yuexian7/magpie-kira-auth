@@ -1,6 +1,6 @@
 {
   "name": "magpie-kira-auth",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Kira AI（kiraai.vn）订阅：邮箱密码、浏览器或 API Key 登录，用账号走原生 OpenAI 对话，实时模型与价格、每日签到、免费额度与钱包余额用量卡，并支持图片、视频、语音与决策模型。",
   "type": "module",
   "main": "./opencode.mjs",
