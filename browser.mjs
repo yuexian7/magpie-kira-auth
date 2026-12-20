@@ -3,7 +3,7 @@
 // 取令牌的方式是读 Chrome 自己存在磁盘上的 Local Storage（leveldb）：
 // 这样 Chrome 开着（插件插不进正在运行的浏览器）也能拿到页面里的 token。
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -291,6 +291,64 @@ export function localStorageDirs(userData, options = {}) {
     if (exists(dir)) out.push(dir)
   }
   return out
+}
+
+/**
+ * 能不能读到这个 User Data：'ok'（有 profile 且可读）、'denied'（被系统拒绝，
+ * macOS 的「App 数据」隐私保护会这样）、'missing'（没有目录）。
+ * 被拒时读 Chrome 永远拿不到票，登录前先看一眼，好直接说明原因。
+ */
+const readHead = (path) => {
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(16)
+    readSync(fd, buf, 0, buf.length, 0)
+    return buf
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function chromeDataAccess(userData = defaultChromeUserData(), options = {}) {
+  const readdir = options.readdir || readdirSync
+  const read = options.read || readHead
+  if (!userData) return 'missing'
+  const denied = (error) =>
+    error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'ENOTCAPABLE'
+  const dirs = []
+  let names
+  try {
+    names = readdir(userData)
+  } catch (error) {
+    return denied(error) ? 'denied' : 'missing'
+  }
+  for (const name of names) {
+    if (name !== 'Default' && !/^Profile \d+$/.test(name)) continue
+    dirs.push(join(userData, name, 'Local Storage', 'leveldb'))
+  }
+  // 目录列表有时不可信（有的运行时会把被拒的 readdir 吞成空列表），空的时候直接挑
+  // 默认 profile 试读。leveldb 目录里一定有 LOCK / CURRENT / LOG：读得到就是读得到，
+  // 读不到（EPERM/EACCES）就是系统不让读——列目录能过、读文件被拒，正是 macOS
+  // 「App 数据」保护的样子。
+  if (!dirs.length) dirs.push(join(userData, 'Default', 'Local Storage', 'leveldb'))
+  for (const dir of dirs) {
+    let files = []
+    try {
+      files = readdir(dir)
+    } catch (error) {
+      if (denied(error)) return 'denied'
+    }
+    const candidates = files.filter((n) => /\.(ldb|log)$/.test(n))
+    for (const name of [...candidates, 'LOCK', 'CURRENT', 'LOG']) {
+      try {
+        read(join(dir, name))
+        return 'ok'
+      } catch (error) {
+        if (denied(error)) return 'denied'
+      }
+    }
+  }
+  return 'missing'
 }
 
 /** 在默认 Chrome 的所有 profile 里找 Kira 的令牌。 */

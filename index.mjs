@@ -904,31 +904,45 @@ function buildMethods(shared) {
         { type: 'text', key: 'account', message: 'Kira 邮箱或用户名', placeholder: 'you@gmail.com' },
         { type: 'password', key: 'password', message: 'Kira 密码' }
       ],
+      // magpie 0.1.65 之后宿主的约定：authorize() 只负责「开始」登录，返回值必须是
+      // 带 callback() 的会话（或者 { type: 'failed' }）；换票放在 callback() 里做，
+      // 宿主会把它放在与 authorize 相同的代理和取消信号下跑。早先这里直接回
+      // { type: 'success' }，新宿主会说 “sign-in gave nothing to finish it with”。
       async authorize(inputs = {}) {
         const account = String(inputs?.account ?? '').trim()
         const password = String(inputs?.password ?? '')
         if (!account || !password) {
           return { type: 'failed', error: '请填写邮箱/用户名和密码' }
         }
-        let resp
-        try {
-          resp = await loginWithPassword(account, password, shared.fetch)
-        } catch (error) {
-          return { type: 'failed', error: explain(error, shared.opts.error_style) }
-        }
-        const user = resp.user || {}
         return {
-          type: 'success',
-          access: resp.token,
-          expires: jwtExpiry(resp.token) || 0,
-          accountId: describeSignIn(user) || account,
-          // 密码也存下来：JWT 到期时 auth.refresh 靠它静默换新票，
-          // 每天自动签到才不会因为票过期而失败。
-          metadata: {
-            email: user.email || account,
-            username: user.username || '',
-            account,
-            password
+          url: '',
+          instructions: '正在用邮箱和密码登录 Kira…',
+          method: 'auto',
+          async callback() {
+            let resp
+            try {
+              resp = await loginWithPassword(account, password, shared.fetch)
+            } catch (error) {
+              return { type: 'failed', error: explain(error, shared.opts.error_style) }
+            }
+            const user = resp.user || {}
+            return {
+              type: 'success',
+              access: resp.token,
+              // Kira 不发刷新令牌：宿主有 access 就会存（refresh 补空串），
+              // 续期由 auth.refresh 用这里留下的密码静默换新票。
+              refresh: '',
+              expires: jwtExpiry(resp.token) || 0,
+              accountId: describeSignIn(user) || account,
+              // 密码也存下来：JWT 到期时 auth.refresh 靠它静默换新票，
+              // 每天自动签到才不会因为票过期而失败。
+              metadata: {
+                email: user.email || account,
+                username: user.username || '',
+                account,
+                password
+              }
+            }
           }
         }
       }
@@ -945,6 +959,19 @@ function buildMethods(shared) {
             error:
               '没找到 Chrome、Edge 或 Brave。装一个 Chromium 内核浏览器再试，' +
               '或者改用「Kira API Key」登录（API Key 不能自动签到）。'
+          }
+        }
+        // macOS 的「App 数据」隐私保护会拒绝读 Chrome 的 Local Storage（EPERM），
+        // 这时登录永远等不到令牌：直接说清楚怎么放行，别让人干等五分钟。
+        const access =
+          typeof shared.browser.chromeDataAccess === 'function' ? shared.browser.chromeDataAccess() : 'ok'
+        if (access === 'denied') {
+          return {
+            type: 'failed',
+            error:
+              'macOS 不允许 magpie 读取 Chrome 的数据（“App 数据”隐私保护），浏览器登录拿不到令牌。' +
+              '在 系统设置 → 隐私与安全性 → 文件与文件夹 里允许 magpie 访问 Chrome 的数据后重试，' +
+              '或者改用「邮箱 + 密码登录」。'
           }
         }
         const signInUrl = shared.referral() ? REGISTER_PAGE : SIGN_IN_PAGE

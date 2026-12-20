@@ -633,14 +633,44 @@ test('插件：邮箱密码登录换到 JWT', async () => {
     {}
   )
   const method = hooks.auth.methods[0]
-  const out = await method.authorize({ account: 'u@k.vn', password: 'p' })
+  const flow = await method.authorize({ account: 'u@k.vn', password: 'p' })
+  // magpie 0.1.65+：authorize 只开始登录，换票在 callback 里（宿主这么要求）
+  assert.equal(flow.type, undefined, '不直接回 success')
+  assert.equal(typeof flow.callback, 'function')
+  const out = await flow.callback()
   assert.equal(out.type, 'success')
   assert.equal(out.access, jwt)
   assert.equal(out.accountId, 'u@k.vn')
   assert.equal(out.expires, 4102444800000)
+  assert.equal(out.refresh, '', 'Kira 不发刷新令牌，宿主按空 refresh 存')
   // 密码留着给 auth.refresh 续期用
   assert.equal(out.metadata.password, 'p')
   assert.equal(out.metadata.account, 'u@k.vn')
+})
+
+test('插件：邮箱密码不对时 callback 把原因交回宿主', async () => {
+  const hooks = await kiraPlugin(
+    { fetch: async () => jsonRes({ error: { code: 'invalid_credentials', message: 'Sai mật khẩu' } }, 401) },
+    {}
+  )
+  const flow = await hooks.auth.methods[0].authorize({ account: 'u@k.vn', password: 'bad' })
+  const out = await flow.callback()
+  assert.equal(out.type, 'failed')
+  assert.match(out.error, /invalid_credentials/)
+})
+
+test('插件：没填邮箱或密码时 authorize 直接失败', async () => {
+  const hooks = await kiraPlugin({}, {})
+  const out = await hooks.auth.methods[0].authorize({ account: 'u@k.vn', password: '' })
+  assert.equal(out.type, 'failed')
+  assert.match(out.error, /邮箱|密码/)
+})
+
+test('插件：Chrome 数据被 macOS 拒绝时浏览器登录直接说明', async () => {
+  const hooks = await kiraPlugin({}, { browserModule: { ...fakeBrowser(), chromeDataAccess: () => 'denied' } })
+  const out = await hooks.auth.methods[1].authorize()
+  assert.equal(out.type, 'failed')
+  assert.match(out.error, /App 数据|文件与文件夹/)
 })
 
 test('插件：JWT 到期时用存下的密码静默续期', async () => {
