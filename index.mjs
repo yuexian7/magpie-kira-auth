@@ -18,6 +18,7 @@ import {
   getPublicSettings,
   getUsageSummary,
   getUserProfile,
+  findOrCreatePermanentKey,
   isSignInError,
   jwtExpiry,
   listModels,
@@ -87,7 +88,31 @@ function makeReferralReader(input, fallback) {
 
 function tokenOf(auth) {
   if (!auth) return ''
+  const permanent = auth?.metadata?.apiKey
+  if (auth?.type !== 'api' && permanent) return String(permanent)
   return String(auth.access || auth.key || '')
+}
+
+// 用量、签到这些 /api/user/*、/api/auth/* 接口只认 JWT；对话走的是长期 API Key。
+// 旧凭据没有 metadata.jwt，那时 access 本身就是 JWT，继续兼容。
+function jwtOf(auth) {
+  if (!auth || auth.type === 'api' || (!auth.access && auth.key)) return ''
+  const stored = auth?.metadata?.jwt
+  if (stored) return String(stored)
+  const access = String(auth.access || '')
+  return access.startsWith('kira_') ? '' : access
+}
+
+// 有长期 API Key 时，JWT 过期只影响用量/签到，不应该把整个账号标成需重新登录。
+function hasPermanentAccess(auth) {
+  if (!auth || auth.type === 'api') return false
+  return Boolean(auth?.metadata?.apiKey) || String(auth?.access || '').startsWith('kira_')
+}
+
+function flagOf(value) {
+  if (value === true || value === 1 || value === '1' || value === 'true') return true
+  if (value === false || value === 0 || value === '0' || value === 'false') return false
+  return undefined
 }
 
 function isKeyAccount(auth) {
@@ -526,14 +551,29 @@ function money(n) {
   return '$' + Number(n || 0).toFixed(2)
 }
 
+function freeQuotaEnabledOf({ summary, publicSettings }) {
+  const s = (summary && (summary.summary || summary)) || {}
+  const pub = publicSettings || {}
+  const a = flagOf(s.hasActiveFreeModels ?? summary?.hasActiveFreeModels)
+  const b = flagOf(pub.has_active_free_models ?? pub.hasActiveFreeModels)
+  if (a === false || b === false) return false
+  const raw = pub.free_limit_default
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n <= 0) return false
+  }
+  return true
+}
+
 // 「今天已经签到过了」的加成、当天用量都从 summary 里读；接口把真正的数字放在 summary.summary，
 // 额度分档设置放在最外层 freeLimitSettings。
-function buildUsage({ auth, profile, summary, settings, packages, style, vndPerUsd }) {
+function buildUsage({ auth, profile, summary, settings, publicSettings, packages, style, vndPerUsd, jwtExpired = false }) {
   const windows = []
   const key = isKeyAccount(auth)
   const balances = profile?.balances || {}
   const s = (summary && (summary.summary || summary)) || {}
-  const freeSettings = settings || summary?.freeLimitSettings || {}
+  const freeSettings = summary?.freeLimitSettings || settings || {}
+  const pub = publicSettings || settings?.publicSettings || {}
 
   const walletVnd = numOr(s.vndBalance ?? balances.vnd_balance)
   const usedToday = numOr(s.tokensUsedToday ?? balances.tokens_used_today)
@@ -543,22 +583,26 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
   const kiraExpires = balances.token_expires_at || s.tokenExpiresAt || null
   const resetsAt = new Date(nextKiraDayReset()).toISOString()
 
-  const freeLimit = freeDailyLimitOf({
-    settings: freeSettings,
-    publicSettings: settings?.publicSettings,
-    walletVnd,
-    fallback: numOr(s.freeDailyLimit, 0)
-  })
+  const freeEnabled = freeQuotaEnabledOf({ summary, publicSettings: pub })
+  const freeLimit = !freeEnabled
+    ? 0
+    : s.freeDailyLimit !== undefined && s.freeDailyLimit !== null && s.freeDailyLimit !== '' && Number.isFinite(Number(s.freeDailyLimit))
+      ? Number(s.freeDailyLimit)
+      : freeDailyLimitOf({ settings: freeSettings, publicSettings: pub, walletVnd, fallback: 0 })
+  const bonusTokens = numOr(s.checkinBonus)
+  const checked = s.isCheckedInToday === true || s.checkedInToday === true
+  const bonusSetting = pub.checkin_bonus_tokens ?? freeSettings.checkinBonus ?? s.checkinBonus
+  const checkinEnabled = freeEnabled && (bonusSetting === undefined || numOr(bonusSetting) > 0)
 
   // 1. Free Model Tokens（今日）
-  if (freeLimit === -1) {
+  if (freeEnabled && freeLimit === -1) {
     windows.push({
       name: 'Free Model Tokens（今日）',
       display: '不限量 · 今日已用 ' + fmt(miniUsed) + ' tokens',
       resetsAt,
       span: 86400
     })
-  } else if (freeLimit > 0) {
+  } else if (freeEnabled && freeLimit > 0) {
     // amount / limit 是计数，used 是百分比留给 magpie 自己算
     windows.push({
       name: 'Free Model Tokens（今日）',
@@ -569,7 +613,7 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
       span: 86400,
       display: '今日 ' + fmt(miniUsed) + ' / ' + fmt(freeLimit) + ' tokens'
     })
-  } else if (usedToday > 0) {
+  } else if (freeEnabled && usedToday > 0) {
     windows.push({ name: 'Free Model Tokens（今日）', display: '今日已用 ' + fmt(usedToday) + ' tokens' })
   }
 
@@ -613,25 +657,25 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
   }
 
   // 6. 签到
-  if (summary) {
-    const bonus = numOr(s.checkinBonus)
-    const checked = s.isCheckedInToday === true || s.checkedInToday === true
-    if (bonus > 0) {
-      windows.push({ name: '签到加成', display: '今日签到 +' + fmt(bonus) + ' tokens', aside: true })
-    } else {
-      windows.push({ name: '签到', display: checked ? '今日已签到' : '今日未签到', aside: true })
-    }
+  if (!checkinEnabled) {
+    windows.push({ name: '签到', display: '暂无签到', aside: true })
   } else if (key) {
     windows.push({
       name: '每日签到',
       display: 'API Key 登录不支持自动签到，请改用「邮箱 + 密码登录」或「浏览器登录」',
       aside: true
     })
+  } else if (summary || checked || bonusTokens > 0) {
+    windows.push({
+      name: '签到',
+      display: checked ? '今日已签到' + (bonusTokens > 0 ? ' +' + fmt(bonusTokens) + ' tokens' : '') : '今日未签到',
+      aside: true
+    })
   }
 
   // 浏览器登录的令牌还剩几天：Kira 不给刷新令牌，插件只能从浏览器里捡新票，
   // 到期前在 Chrome 里登录一次 kiraai.vn 就能自动续上——写在卡上，别让人莫名其妙掉线。
-  if (!key && auth?.metadata?.browser && Number(auth.expires) > 0) {
+  if (!key && auth?.metadata?.browser && !hasPermanentAccess(auth) && Number(auth.expires) > 0) {
     const days = Math.ceil((Number(auth.expires) - Date.now()) / 86400000)
     windows.push({
       name: '登录令牌',
@@ -643,18 +687,22 @@ function buildUsage({ auth, profile, summary, settings, packages, style, vndPerU
     })
   }
 
+  if (jwtExpired) {
+    windows.push({ name: '用量登录', display: '登录令牌已过期，长期 API Key 仍可对话；请重新登录 Kira 刷新用量', aside: true })
+  }
+
   // 今日用量放最后：卡片里紧挨着底部那行总余额
   windows.push({ name: '今日用量', display: '今天用掉 ' + fmt(usedToday) + ' tokens' })
 
-  // 总余额 = Free Model Tokens 剩下的 + 签到送的 + Kira Model Tokens，只报一个 token 数
-  const freeLeft = freeLimit === -1 ? 0 : Math.max(0, freeLimit - miniUsed)
-  const bonusTokens = numOr(s.checkinBonus)
-  const totalTokens =
-    (freeLimit === -1 ? 0 : freeLeft) + bonusTokens + numOr(kiraTokens)
+  // 总余额 = 免费额度剩余（freeDailyLimit 已含签到加成，不要再加一次）+ Kira Model Tokens
+  const freeLeft = freeEnabled && freeLimit !== -1 ? Math.max(0, freeLimit - miniUsed) : 0
+  const hasDirectLimit = s.freeDailyLimit !== undefined && s.freeDailyLimit !== null && s.freeDailyLimit !== '' && Number.isFinite(Number(s.freeDailyLimit))
+  const bonusExtra = !hasDirectLimit && checkinEnabled && checked ? bonusTokens : 0
+  const totalTokens = (freeEnabled && freeLimit !== -1 ? freeLeft : 0) + bonusExtra + numOr(kiraTokens)
 
   const out = {
     user: profile?.email || profile?.username || '',
-    balance: freeLimit === -1 ? '不限量' : fmt(totalTokens) + ' tokens',
+    balance: freeEnabled && freeLimit === -1 ? '不限量' : fmt(totalTokens) + ' tokens',
     windows
   }
 
@@ -672,22 +720,25 @@ function usageHook(shared) {
     const token = tokenOf(auth)
     if (!token) return { error: '未登录 Kira', windows: [] }
     const key = isKeyAccount(auth)
+    const jwt = jwtOf(auth)
+    const permanent = hasPermanentAccess(auth)
+    let jwtExpired = false
 
     let profile = null
     try {
       profile = await getUserProfile(token, shared.fetch)
     } catch (error) {
-      if (isSignInError(error)) return { error: explain(error, shared.opts.error_style), signIn: 'expired', windows: [] }
+      if (isSignInError(error) && !permanent) return { error: explain(error, shared.opts.error_style), signIn: 'expired', windows: [] }
       return { error: explain(error, shared.opts.error_style), windows: [] }
     }
 
     // 站内的 state.user 就是 /api/auth/me 的 user：token_balance / vnd_balance 在这里最准
     let me = null
-    if (!key) {
+    if (jwt) {
       try {
-        me = await verifyJWT(token, shared.fetch)
-      } catch {
-        me = null
+        me = await verifyJWT(jwt, shared.fetch)
+      } catch (error) {
+        if (isSignInError(error)) jwtExpired = true
       }
     }
     if (me) {
@@ -704,11 +755,14 @@ function usageHook(shared) {
     }
 
     let summary = null
-    if (!key) {
+    if (jwt) {
       try {
-        summary = await getUsageSummary(token, shared.fetch)
+        summary = await getUsageSummary(jwt, shared.fetch)
       } catch (error) {
-        if (isSignInError(error)) return { error: explain(error, shared.opts.error_style), signIn: 'expired', windows: [] }
+        if (isSignInError(error)) {
+          if (!permanent) return { error: explain(error, shared.opts.error_style), signIn: 'expired', windows: [] }
+          jwtExpired = true
+        }
         summary = null
       }
     }
@@ -723,10 +777,12 @@ function usageHook(shared) {
       }
     }
     let packages = []
-    try {
-      packages = await getMyPackages(token, shared.fetch)
-    } catch {
-      packages = []
+    if (jwt) {
+      try {
+        packages = await getMyPackages(jwt, shared.fetch)
+      } catch {
+        packages = []
+      }
     }
 
     return buildUsage({
@@ -734,7 +790,9 @@ function usageHook(shared) {
       profile,
       summary,
       settings: { ...(summary?.freeLimitSettings || {}), publicSettings },
+      publicSettings,
       packages,
+      jwtExpired,
       vndPerUsd: shared.opts.vnd_per_usd,
       style: shared.opts.error_style
     })
@@ -756,6 +814,19 @@ function usageHook(shared) {
 // 你在浏览器里重新登录一下，下一次续期就把账号救回来了。
 const RENEW_LEAD = 60 * 60 * 1000
 
+// 用 JWT 铸造（或复用）一把永远不过期的 API Key 作对话凭据；失败就退回 JWT 本身，
+// 登录/续期不因铸造失败而中断。JWT 只留给用量与签到接口。
+async function permanentKeyFor(shared, jwt, existing) {
+  if (existing && String(existing).startsWith('kira_')) return String(existing)
+  if (!jwt) return ''
+  try {
+    const r = await findOrCreatePermanentKey(jwt, shared.fetch)
+    return r?.key && String(r.key).startsWith('kira_') ? String(r.key) : ''
+  } catch {
+    return ''
+  }
+}
+
 function refreshHook(shared) {
   return async function refresh(auth) {
     const meta = auth?.metadata || {}
@@ -764,9 +835,14 @@ function refreshHook(shared) {
     if (account && password) {
       const resp = await loginWithPassword(account, password, shared.fetch)
       if (!resp?.token) throw new Error('续期失败：Kira 没返回令牌')
-      return { access: resp.token, expires: jwtExpiry(resp.token) || 0 }
+      const apiKey = await permanentKeyFor(shared, resp.token, meta.apiKey)
+      return {
+        access: apiKey || resp.token,
+        expires: jwtExpiry(resp.token) || 0,
+        metadata: { ...meta, jwt: resp.token, ...(apiKey ? { apiKey } : {}) }
+      }
     }
-    return (await harvestBrowserToken(shared, tokenOf(auth), meta)) || undefined
+    return (await harvestBrowserToken(shared, jwtOf(auth) || tokenOf(auth), meta)) || undefined
   }
 }
 
@@ -815,7 +891,12 @@ async function harvestBrowserToken(shared, current, meta) {
     if (!user) continue
     const got = String(user.email || user.username || '').trim().toLowerCase()
     if (want && got && got !== want) continue
-    return { access: cand.token, expires: cand.expires || jwtExpiry(cand.token) || 0 }
+    const apiKey = await permanentKeyFor(shared, cand.token, meta?.apiKey)
+    return {
+      access: apiKey || cand.token,
+      expires: cand.expires || jwtExpiry(cand.token) || 0,
+      metadata: { ...(meta || {}), jwt: cand.token, ...(apiKey ? { apiKey } : {}) }
+    }
   }
   return null
 }
@@ -841,8 +922,23 @@ function checkinHook(shared) {
         message: 'API Key 登录不能自动签到（Kira 的签到接口只接受账号登录）。请在 Providers 里改用「邮箱 + 密码登录」或「浏览器登录」。'
       }
     }
-    const token = tokenOf(auth)
-    if (!token) return { outcome: 'failed', message: '未登录 Kira' }
+    const jwt = jwtOf(auth)
+    if (!jwt) {
+      if (hasPermanentAccess(auth)) return { outcome: 'failed', message: '登录令牌已过期，请重新登录 Kira 刷新用量与签到；长期 API Key 仍可对话' }
+      return { outcome: 'failed', message: '未登录 Kira' }
+    }
+    const token = jwt
+
+    // 官网没开签到/免费额度活动时直接说暂无签到，不要先去 POST 再把错误当失败。
+    try {
+      const summary = await getUsageSummary(token, shared.fetch).catch(() => null)
+      const pub = shared.publicSettings || (await getPublicSettings(shared.fetch).catch(() => null))
+      if (!freeQuotaEnabledOf({ summary, publicSettings: pub })) {
+        return { outcome: 'inactive', message: '暂无签到活动' }
+      }
+    } catch {
+      // 状态查不到就照常尝试下面的签到接口，由它给出最终结果。
+    }
 
     let r
     try {
@@ -864,6 +960,7 @@ function checkinHook(shared) {
       }
       throw Object.assign(new Error(explain(r.err, shared.opts.error_style)), { signIn: 'expired' })
     }
+    if (r.status === 404 || r.status === 405 || r.status === 410) return { outcome: 'inactive', message: '暂无签到活动' }
     if (!r.ok) return { outcome: 'failed', message: explain(r.err, shared.opts.error_style) }
 
     const credit = Number(b.tokens_rewarded) || 0
@@ -917,9 +1014,10 @@ function buildMethods(shared) {
           return { type: 'failed', error: explain(error, shared.opts.error_style) }
         }
         const user = resp.user || {}
+        const apiKey = await permanentKeyFor(shared, resp.token, '')
         return {
           type: 'success',
-          access: resp.token,
+          access: apiKey || resp.token,
           expires: jwtExpiry(resp.token) || 0,
           accountId: describeSignIn(user) || account,
           // 密码也存下来：JWT 到期时 auth.refresh 靠它静默换新票，
@@ -928,7 +1026,9 @@ function buildMethods(shared) {
             email: user.email || account,
             username: user.username || '',
             account,
-            password
+            password,
+            jwt: resp.token,
+            ...(apiKey ? { apiKey } : {})
           }
         }
       }
@@ -976,12 +1076,13 @@ function buildMethods(shared) {
             try {
               const result = await harvest
               const user = result.user || {}
+              const apiKey = await permanentKeyFor(shared, result.token, '')
               return {
                 type: 'success',
-                access: result.token,
+                access: apiKey || result.token,
                 expires: jwtExpiry(result.token) || 0,
                 accountId: describeSignIn(user) || result.email || 'kira',
-                metadata: { email: user.email || result.email || '', username: user.username || '', browser: 'chrome' }
+                metadata: { email: user.email || result.email || '', username: user.username || '', browser: 'chrome', jwt: result.token, ...(apiKey ? { apiKey } : {}) }
               }
             } catch (error) {
               return { type: 'failed', error: error?.message || String(error) }
@@ -1075,6 +1176,9 @@ export const _internal = {
   readOptions,
   makeReferralReader,
   tokenOf,
+  jwtOf,
+  hasPermanentAccess,
+  freeQuotaEnabledOf,
   isKeyAccount,
   nextKiraDayReset,
   buildUsage,

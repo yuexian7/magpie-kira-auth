@@ -172,6 +172,53 @@ export async function getRecentLogs(token, limit = 5, fetchImpl = fetch) {
   return body?.logs ?? []
 }
 
+// ---- 长期 API Key（登录后自动铸造，永不过期，供对话使用）----
+// Kira 的 JWT 只有 7 天且没有 refresh 接口；API Key 不走 /api/user/* 这些
+// 账号接口，但 /api/v1/* 的模型、对话、图片、视频全都认它。把登录时铸造的
+// API Key 作为长期对话凭据，JWT 只留给用量和签到，就不会 7 天掉线。
+export const PERMANENT_KEY_NAME = 'magpie-kira-auth'
+
+export async function listApiKeys(token, fetchImpl = fetch) {
+  const res = await kiraFetch(ORIGIN + '/api/user/keys', { headers: authHeaders(token) }, fetchImpl)
+  const body = await asJSON(res)
+  if (!res.ok) throw new KiraError(explain(readKiraError(res.status, body)), readKiraError(res.status, body))
+  return Array.isArray(body?.keys) ? body.keys : Array.isArray(body) ? body : []
+}
+
+export async function createApiKey(token, { name = PERMANENT_KEY_NAME } = {}, fetchImpl = fetch) {
+  const res = await kiraFetch(
+    ORIGIN + '/api/user/keys',
+    {
+      method: 'POST',
+      headers: authHeaders(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ name, model_access_type: 'all', allowed_models: [], expires_at: null })
+    },
+    fetchImpl
+  )
+  const body = await asJSON(res)
+  const key = body?.key?.key_value
+  if (!res.ok || !key) throw new KiraError(explain(readKiraError(res.status, body)), readKiraError(res.status, body))
+  return body.key
+}
+
+export async function findOrCreatePermanentKey(token, fetchImpl = fetch) {
+  const usable = (k) =>
+    k &&
+    String(k.name || '') === PERMANENT_KEY_NAME &&
+    String(k.status || 'active') === 'active' &&
+    !k.expires_at &&
+    String(k.key_value || '').startsWith('kira_')
+  let found = null
+  try {
+    found = (await listApiKeys(token, fetchImpl)).find(usable) || null
+  } catch {
+    // 列表失败时仍可以试一次创建；真失败由调用方退回 JWT，不影响登录。
+  }
+  if (found) return { key: found.key_value, reused: true }
+  const created = await createApiKey(token, {}, fetchImpl)
+  return { key: created.key_value, reused: false }
+}
+
 // ---- 签到（仅 JWT）----
 export async function checkIn(token, fetchImpl = fetch) {
   const res = await kiraFetch(

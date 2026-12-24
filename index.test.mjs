@@ -10,6 +10,9 @@ const {
   readOptions,
   makeReferralReader,
   tokenOf,
+  jwtOf,
+  hasPermanentAccess,
+  freeQuotaEnabledOf,
   isKeyAccount,
   nextKiraDayReset,
   buildUsage,
@@ -240,7 +243,7 @@ test('用量卡：三种额度分开显示，总余额 = 免费剩余 + 签到 +
     auth: { type: 'oauth', access: 'jwt' },
     profile: { email: 'a@b.c', balances: { vnd_balance: 26300, token_balance: 1000 } },
     summary: usageBody(
-      { tokensUsedToday: 500, kiraMiniUsedToday: 500, vndBalance: 26300, checkinBonus: 50000000, totalTokens: 9000, totalRequests: 3 },
+      { tokensUsedToday: 500, kiraMiniUsedToday: 500, vndBalance: 26300, checkinBonus: 50000000, isCheckedInToday: true, totalTokens: 9000, totalRequests: 3 },
       { limitDefault: 150000000 }
     ),
     vndPerUsd: 26300
@@ -354,7 +357,7 @@ test('usage hook：账号模式带公开设置和套餐，且没有充值/注册
   assert.equal(out.user, 'a@b.c')
   assert.equal(out.actions, undefined, '别再加充值/注册按钮')
   const free = out.windows.find((w) => w.name === 'Free Model Tokens（今日）')
-  assert.equal(free.limit, 150000000, '账户自己的分档优先于 summary.freeDailyLimit')
+  assert.equal(free.limit, 100000000, '官网看板直接展示 summary.freeDailyLimit，它已包含签到加成')
 })
 
 // ---------------------------------------------------------------- checkin
@@ -784,4 +787,96 @@ test('STT 模型：id 带 transcribe（Magpie 靠它归到语音转文字），�
   assert.equal(m.capabilities.input.text, false)
   // 输出一个 true 都没有：Magpie 不会把它挂到 Agent 的模型列表里
   assert.ok(Object.values(m.capabilities.output).every((v) => v === false))
+})
+test('用量卡：官网关闭免费模型时只显示订阅余额，不再虚报每日免费额度', () => {
+  const out = buildUsage({
+    auth: { type: 'oauth', access: 'jwt' },
+    profile: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 240000 } },
+    summary: usageBody(
+      { tokensUsedToday: 0, kiraMiniUsedToday: 0, vndBalance: 0, tokenBalance: 240000, freeDailyLimit: 10000000, checkinBonus: 5000000, isCheckedInToday: true, hasActiveFreeModels: false },
+      { limitDefault: 5000000, checkinBonus: 5000000 }
+    ),
+    publicSettings: { has_active_free_models: false, free_limit_default: '0' },
+    vndPerUsd: 26300
+  })
+  assert.equal(out.windows.some((w) => w.name === 'Free Model Tokens（今日）'), false)
+  assert.equal(out.balance, '240,000 tokens')
+  const ci = out.windows.find((w) => w.name === '签到')
+  assert.equal(ci.display, '暂无签到')
+})
+test('签到：官网没有免费模型活动时返回 inactive，不去领取', async () => {
+  const shared = sharedWith({
+    fetch: async (url) => {
+      const u = String(url)
+      if (u.includes('/api/user/usage')) return jsonRes({ summary: { hasActiveFreeModels: false, freeDailyLimit: 10000000 }, freeLimitSettings: {} })
+      if (u.includes('/api/auth/public-settings')) return jsonRes({ settings: { has_active_free_models: false } })
+      return jsonRes({ tokens_rewarded: 5000000 })
+    }
+  })
+  const out = await checkinHook(shared)(async () => ({ type: 'oauth', access: 'jwt' }))
+  assert.equal(out.outcome, 'inactive')
+  assert.match(out.message, /暂无签到/)
+})
+test('令牌分工：有长期 API Key 时对话用 Key、用量签到用 JWT；旧凭据兼容', () => {
+  const upgraded = { type: 'oauth', access: 'kira_permanent', expires: 4102444800000, metadata: { jwt: 'header.payload.sig', apiKey: 'kira_permanent', browser: 'chrome' } }
+  assert.equal(tokenOf(upgraded), 'kira_permanent')
+  assert.equal(jwtOf(upgraded), 'header.payload.sig')
+  assert.equal(hasPermanentAccess(upgraded), true)
+  const legacy = { type: 'oauth', access: 'header.payload.sig' }
+  assert.equal(tokenOf(legacy), 'header.payload.sig')
+  assert.equal(jwtOf(legacy), 'header.payload.sig')
+  assert.equal(hasPermanentAccess(legacy), false)
+  assert.equal(jwtOf({ type: 'api', key: 'kira_x' }), '')
+  assert.equal(freeQuotaEnabledOf({ summary: { summary: { hasActiveFreeModels: false } }, publicSettings: {} }), false)
+  assert.equal(freeQuotaEnabledOf({ summary: {}, publicSettings: { has_active_free_models: true, free_limit_default: '5000000' } }), true)
+  const card = buildUsage({ auth: upgraded, profile: { email: 'a@b.c', balances: {} }, summary: {}, settings: {}, packages: [] })
+  assert.equal(card.windows.some((w) => w.name === '登录令牌'), false)
+})
+test('登录：邮箱密码登录铸造长期 API Key，JWT 留给用量', async () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url')
+  const jwt = 'h.' + payload + '.s'
+  const hooks = await kiraPlugin(
+    {
+      fetch: async (url, init) => {
+        const u = String(url)
+        if (u.includes('/api/auth/login')) return jsonRes({ token: jwt, user: { email: 'u@k.vn' } })
+        if (u.includes('/api/user/keys') && init?.method === 'POST') return jsonRes({ key: { id: 'k1', name: 'magpie-kira-auth', key_value: 'kira_permanent123', status: 'active', expires_at: null } }, 201)
+        if (u.includes('/api/user/keys')) return jsonRes({ keys: [] })
+        return jsonRes({}, 404)
+      }
+    },
+    {}
+  )
+  const out = await hooks.auth.methods[0].authorize({ account: 'u@k.vn', password: 'p' })
+  assert.equal(out.type, 'success')
+  assert.equal(out.access, 'kira_permanent123')
+  assert.equal(out.metadata.jwt, jwt)
+  assert.equal(out.metadata.apiKey, 'kira_permanent123')
+  assert.equal(out.expires, 4102444800000)
+})
+test('续期：已有长期 API Key 时只换 JWT，Key 不变', async () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 4102444800 })).toString('base64url')
+  const fresh = 'n.' + payload + '.s'
+  const hooks = await kiraPlugin({ fetch: async () => jsonRes({ token: fresh, user: { email: 'u@k.vn' } }) }, {})
+  const renewed = await hooks.auth.refresh({ type: 'oauth', access: 'kira_permanent123', metadata: { account: 'u@k.vn', password: 'p', apiKey: 'kira_permanent123', jwt: 'old' } })
+  assert.equal(renewed.access, 'kira_permanent123')
+  assert.equal(renewed.metadata.jwt, fresh)
+  assert.equal(renewed.metadata.apiKey, 'kira_permanent123')
+})
+test('用量：JWT 过期但有长期 Key 时不标登录失效，余额仍来自资料', async () => {
+  const shared = sharedWith({
+    fetch: async (url) => {
+      const u = String(url)
+      if (u.includes('/user/profile')) return jsonRes({ user: { email: 'a@b.c', balances: { vnd_balance: 0, token_balance: 240000 } } })
+      if (u.includes('/api/user/usage')) return jsonRes({ error: { code: 'invalid_or_expired_token', message: 'expired' } }, 401)
+      if (u.includes('/api/auth/me')) return jsonRes({ error: { code: 'invalid_or_expired_token', message: 'expired' } }, 401)
+      if (u.includes('/api/auth/public-settings')) return jsonRes({ settings: { has_active_free_models: false } })
+      return jsonRes({}, 404)
+    }
+  })
+  const auth = { type: 'oauth', access: 'kira_permanent123', metadata: { jwt: 'old.jwt.sig', apiKey: 'kira_permanent123' } }
+  const out = await usageHook(shared)(async () => auth)
+  assert.notEqual(out.signIn, 'expired')
+  assert.equal(out.balance, '240,000 tokens')
+  assert.ok(out.windows.some((w) => w.name === '用量登录'))
 })
